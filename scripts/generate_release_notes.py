@@ -36,7 +36,7 @@ def main() -> int:
     changelog_text = Path("CHANGELOG.md").read_text(encoding="utf-8")
     ver = tag.lstrip("v")
     section_match = re.search(
-        rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## |\Z)",
+        rf"(?ms)^## \[?v?{re.escape(ver)}\]?(?:\s|$)[^\n]*\n(.*?)(?=^## |\Z)",
         changelog_text,
     )
     changelog_section = (
