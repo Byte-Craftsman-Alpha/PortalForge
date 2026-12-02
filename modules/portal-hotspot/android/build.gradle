@@ -1,0 +1,23 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.portalhotspot'
+version = '0.1.0'
+
+android {
+  namespace "expo.modules.portalhotspot"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}
+
+dependencies {
+  // Portal HTTP server (pure JVM, also used by tests/native/GuestServerTest.kt)
+  implementation 'org.nanohttpd:nanohttpd:2.3.1'
+}
