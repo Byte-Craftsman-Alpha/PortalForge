@@ -22,6 +22,7 @@ jobs:
   build-and-release:
     name: Build Signed APKs & Publish Release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -95,7 +96,7 @@ jobs:
           PORTALFORGE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           mkdir -p "${RUNNER_TEMP}/release-artifacts"
-          ./android/gradlew -p android :app:assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
+          ./android/gradlew -p android :app:assembleRelease -PreactNativeArchitectures=arm64-v8a --max-workers=2 --no-daemon
           cp android/app/build/outputs/apk/release/app-release.apk \
             "${RUNNER_TEMP}/release-artifacts/PortalForge-${{ steps.meta.outputs.tag }}-arm64-v8a.apk"
 
@@ -106,7 +107,7 @@ jobs:
           PORTALFORGE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           PORTALFORGE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          ./android/gradlew -p android :app:assembleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a,x86_64 --no-daemon
+          ./android/gradlew -p android :app:assembleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a,x86_64 --max-workers=2 --no-daemon
           cp android/app/build/outputs/apk/release/app-release.apk \
             "${RUNNER_TEMP}/release-artifacts/PortalForge-${{ steps.meta.outputs.tag }}-universal.apk"
 

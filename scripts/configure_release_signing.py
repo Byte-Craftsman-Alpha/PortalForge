@@ -46,6 +46,33 @@ def main() -> int:
 
     build_gradle.write_text(content, encoding="utf-8")
     print(f"Configured release signingConfig in {build_gradle}")
+
+    gradle_props = build_gradle.parent.parent / "gradle.properties"
+    if gradle_props.is_file():
+        props_text = gradle_props.read_text(encoding="utf-8")
+        jvm_line = (
+            "org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m "
+            "-XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8"
+        )
+        updated_lines = []
+        replaced_jvm = False
+        has_kotlin_jvm = False
+        for line in props_text.splitlines():
+            if line.startswith("org.gradle.jvmargs="):
+                updated_lines.append(jvm_line)
+                replaced_jvm = True
+            elif line.startswith("kotlin.daemon.jvmargs="):
+                updated_lines.append("kotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=1024m")
+                has_kotlin_jvm = True
+            else:
+                updated_lines.append(line)
+        if not replaced_jvm:
+            updated_lines.append(jvm_line)
+        if not has_kotlin_jvm:
+            updated_lines.append("kotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=1024m")
+        gradle_props.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+        print(f"Configured Gradle & Kotlin Metaspace JVM args in {gradle_props}")
+
     return 0
 
 
