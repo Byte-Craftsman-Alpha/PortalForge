@@ -75,9 +75,9 @@ class GuestServer(
     val revoked = ArrayList<Pair<String, String>>()
     synchronized(lock) {
       applyConfig(config)
-      val iter = authorizedIps.entries.iterator()
-      while (iter.hasNext()) {
-        val (ip, uname) = iter.next()
+      val activeUsers = authorizedIps.entries.map { it.value }
+      val processedUsers = HashSet<String>()
+      for (uname in activeUsers) {
         val acct = users[uname]
         val reason = when {
           acct == null -> "removed"
@@ -86,18 +86,13 @@ class GuestServer(
           !policyAllowsLocked(acct) -> "policy"
           else -> null
         }
-        if (reason != null) {
-          iter.remove()
-          devices[ip]?.let {
-            it.user = null
-            it.down = 0.0
-            it.up = 0.0
-          }
-          revoked.add(ip to reason)
+        if (reason != null && processedUsers.add(uname)) {
+          val targets = revokeUserLocked(uname)
+          targets.forEach { targetIp -> revoked.add(targetIp to reason) }
         }
       }
     }
-    revoked.forEach { (ip, reason) -> listener?.onClientRevoked(ip, reason) }
+    revoked.distinctBy { it.first }.forEach { (ip, reason) -> listener?.onClientRevoked(ip, reason) }
   }
 
   /** Devices seen on the portal/network recently, newest activity first. */
@@ -132,7 +127,14 @@ class GuestServer(
     out
   }
 
+  fun isIpAuthorized(ip: String): Boolean = synchronized(lock) {
+    val uname = authorizedIps[ip] ?: return@synchronized false
+    val acct = users[uname] ?: return@synchronized false
+    acct.enabled && !quotaExceededLocked(acct, uname) && policyAllowsLocked(acct)
+  }
+
   fun authorizeClient(ip: String): ProxyAuthResult {
+    val revokedIps = ArrayList<String>()
     var revokedReason: String? = null
     val result = synchronized(lock) {
       val uname = authorizedIps[ip]
@@ -141,20 +143,17 @@ class GuestServer(
         uname == null || acct == null ->
           ProxyAuthResult(false, null, 0.0, 0L, "unauthenticated")
         !acct.enabled -> {
-          authorizedIps.remove(ip)
-          devices[ip]?.user = null
+          revokedIps.addAll(revokeUserLocked(uname))
           revokedReason = "paused"
           ProxyAuthResult(false, null, 0.0, 0L, "paused")
         }
         quotaExceededLocked(acct, uname) -> {
-          authorizedIps.remove(ip)
-          devices[ip]?.user = null
+          revokedIps.addAll(revokeUserLocked(uname))
           revokedReason = "quota"
           ProxyAuthResult(false, null, 0.0, 0L, "quota")
         }
         !policyAllowsLocked(acct) -> {
-          authorizedIps.remove(ip)
-          devices[ip]?.user = null
+          revokedIps.addAll(revokeUserLocked(uname))
           revokedReason = "policy"
           ProxyAuthResult(false, null, 0.0, 0L, "policy")
         }
@@ -166,7 +165,11 @@ class GuestServer(
         }
       }
     }
-    revokedReason?.let { listener?.onClientRevoked(ip, it) }
+    val reason = revokedReason
+    if (reason != null) {
+      if (ip !in revokedIps) revokedIps.add(ip)
+      revokedIps.forEach { targetIp -> listener?.onClientRevoked(targetIp, reason) }
+    }
     return result
   }
 
@@ -182,9 +185,10 @@ class GuestServer(
   ): Boolean {
     if (downBytes <= 0L && upBytes <= 0L) return false
     var quotaHit = false
+    val revokedIps = ArrayList<String>()
     synchronized(lock) {
       val now = System.currentTimeMillis()
-      val d = devices[ip] ?: deviceLocked(ip, "")
+      val d = devices[ip] ?: deviceLocked(ip, ClientSignal())
       d.lastSeen = now
       d.downBytesWindow += downBytes
       d.upBytesWindow += upBytes
@@ -196,23 +200,24 @@ class GuestServer(
         val acct = users[uname]
         if (acct != null && quotaExceededLocked(acct, uname)) {
           quotaHit = true
-          val ipsToRevoke = authorizedIps.filterValues { it == uname }.keys.toList()
-          ipsToRevoke.forEach { targetIp ->
-            authorizedIps.remove(targetIp)
-            devices[targetIp]?.let {
-              it.user = null
-              it.down = 0.0
-              it.up = 0.0
-            }
-          }
-          sessions.entries.removeIf { it.value == uname }
+          revokedIps.addAll(revokeUserLocked(uname))
+          if (ip !in revokedIps) revokedIps.add(ip)
         }
       }
     }
     if (quotaHit) {
-      listener?.onClientRevoked(ip, "quota")
+      revokedIps.forEach { targetIp -> listener?.onClientRevoked(targetIp, "quota") }
     }
     return quotaHit
+  }
+
+  /** Observe HTTP headers (e.g. from proxy requests) to refine device identification. */
+  fun observeHttpClient(ip: String, headers: Map<String, String>, isProbe: Boolean = false) {
+    val sig = signalFromHeaders(headers, isProbe = isProbe)
+    synchronized(lock) {
+      val d = deviceLocked(ip, sig)
+      d.lastSeen = System.currentTimeMillis()
+    }
   }
 
   fun upsertNeighborDevice(ip: String, mac: String?, nameHint: String? = null) {
@@ -278,14 +283,18 @@ class GuestServer(
           handleProxyPac(session)
         session.method == Method.GET && isCaptiveProbeUri(uri) ->
           handleCaptiveProbe(uri, ip, session)
+        session.method == Method.POST && uri == "/client-info" ->
+          handleClientInfo(session, ip)
         session.method == Method.POST && uri == "/login" ->
           handleLogin(session, ip)
         session.method == Method.POST && uri == "/logout" ->
           handleLogout(session, ip)
         session.method == Method.GET && uri == "/" ->
           handlePage(session, ip)
-        session.method == Method.GET && isForeignHost(session) && !authorizeClient(ip).allowed ->
+        session.method == Method.GET && isForeignHost(session) && !authorizeClient(ip).allowed -> {
+          observeHttpClient(ip, session.headers, isProbe = false)
           redirectToPortal(session)
+        }
         else ->
           htmlResponse(Response.Status.NOT_FOUND, "<!doctype html><p>Not found</p>")
       }
@@ -332,9 +341,9 @@ class GuestServer(
   }
 
   private fun handleCaptiveProbe(uri: String, ip: String, session: IHTTPSession): Response {
-    val ua = session.headers["user-agent"] ?: ""
+    val sig = signalFromHeaders(session.headers, isProbe = true)
     synchronized(lock) {
-      val d = deviceLocked(ip, ua)
+      val d = deviceLocked(ip, sig)
       d.lastSeen = System.currentTimeMillis()
     }
     if (!authorizeClient(ip).allowed) {
@@ -351,6 +360,23 @@ class GuestServer(
         newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Microsoft NCSI")
       else ->
         newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "success")
+    }
+  }
+
+  private fun handleClientInfo(session: IHTTPSession, ip: String): Response {
+    val params = HashMap<String, String>()
+    try {
+      session.parseBody(params)
+    } catch (_: Exception) {
+    }
+    session.parameters.forEach { (k, v) -> params.putIfAbsent(k, v.firstOrNull() ?: return@forEach) }
+    val sig = signalFromHeadersAndParams(session.headers, params, isProbe = false)
+    synchronized(lock) {
+      val d = deviceLocked(ip, sig)
+      d.lastSeen = System.currentTimeMillis()
+    }
+    return newFixedLengthResponse(Response.Status.NO_CONTENT, MIME_PLAINTEXT, "").apply {
+      addHeader("Cache-Control", "no-store")
     }
   }
 
@@ -371,10 +397,11 @@ class GuestServer(
 
   private fun handlePage(session: IHTTPSession, ip: String): Response {
     val token = cookieToken(session)
-    val ua = session.headers["user-agent"] ?: ""
+    val sig = signalFromHeaders(session.headers, isProbe = false)
+    val revokedIps = ArrayList<String>()
     var revokedReason: String? = null
     val plan = synchronized(lock) {
-      val device = deviceLocked(ip, ua)
+      val device = deviceLocked(ip, sig)
       device.lastSeen = System.currentTimeMillis()
       val username = token?.let { sessions[it] } ?: authorizedIps[ip]
       val account = username?.let { users[it] }
@@ -382,21 +409,18 @@ class GuestServer(
         username == null || account == null ->
           Plan(pageLocked(renderGate(null)), Response.Status.OK, null)
         !account.enabled -> {
-          token?.let { sessions.remove(it); sessionIps.remove(it) }
-          if (authorizedIps.remove(ip) != null) revokedReason = "paused"
-          device.user = null
+          revokedIps.addAll(revokeUserLocked(username))
+          revokedReason = "paused"
           Plan(pageLocked(renderGate(MSG_PAUSED)), Response.Status.OK, null)
         }
         quotaExceededLocked(account, username) -> {
-          token?.let { sessions.remove(it); sessionIps.remove(it) }
-          if (authorizedIps.remove(ip) != null) revokedReason = "quota"
-          device.user = null
+          revokedIps.addAll(revokeUserLocked(username))
+          revokedReason = "quota"
           Plan(pageLocked(renderGate(MSG_QUOTA)), Response.Status.OK, null)
         }
         !policyAllowsLocked(account) -> {
-          token?.let { sessions.remove(it); sessionIps.remove(it) }
-          if (authorizedIps.remove(ip) != null) revokedReason = "policy"
-          device.user = null
+          revokedIps.addAll(revokeUserLocked(username))
+          revokedReason = "policy"
           Plan(pageLocked(renderGate(MSG_POLICY)), Response.Status.OK, null)
         }
         else -> {
@@ -406,7 +430,11 @@ class GuestServer(
         }
       }
     }
-    revokedReason?.let { listener?.onClientRevoked(ip, it) }
+    val reason = revokedReason
+    if (reason != null) {
+      if (ip !in revokedIps) revokedIps.add(ip)
+      revokedIps.forEach { targetIp -> listener?.onClientRevoked(targetIp, reason) }
+    }
     return finalize(plan, ip, session)
   }
 
@@ -416,10 +444,10 @@ class GuestServer(
     session.parameters.forEach { (k, v) -> params.putIfAbsent(k, v.firstOrNull() ?: return@forEach) }
     val username = params["username"]?.trim() ?: ""
     val password = params["password"] ?: ""
-    val ua = session.headers["user-agent"] ?: ""
+    val sig = signalFromHeadersAndParams(session.headers, params, isProbe = false)
 
     val result: LoginResult = synchronized(lock) {
-      val device = deviceLocked(ip, ua)
+      val device = deviceLocked(ip, sig)
       device.lastSeen = System.currentTimeMillis()
       val account = users[username]
       val failure = when {
@@ -508,6 +536,21 @@ class GuestServer(
         "</style></head><body><main class=\"card\">",
     )
     append(content)
+    append("<script>(function(){try{")
+    append("var u=navigator.userAgent||'',pl=navigator.platform||'',t=String(navigator.maxTouchPoints||0),m='',mo='';")
+    append("function send(p){")
+    append("var f=document.querySelector('form[action=\"/login\"]');")
+    append("if(f){Object.keys(p).forEach(function(k){var el=f.querySelector('input[name=\"'+k+'\"]');if(el)el.value=p[k];});}")
+    append("if(window.fetch&&!window.__pfSent){window.__pfSent=1;var b=Object.keys(p).map(function(k){return encodeURIComponent(k)+'='+encodeURIComponent(p[k]);}).join('&');")
+    append("fetch('/client-info',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b}).catch(function(){});}")
+    append("}")
+    append("var base={client_ua:u,client_platform:pl,client_touch:t,client_mobile:m,client_model:mo};send(base);")
+    append("if(navigator.userAgentData){base.client_mobile=navigator.userAgentData.mobile?'true':'false';")
+    append("if(navigator.userAgentData.platform)base.client_platform=navigator.userAgentData.platform;")
+    append("if(navigator.userAgentData.getHighEntropyValues){navigator.userAgentData.getHighEntropyValues(['platform','model','mobile']).then(function(h){")
+    append("window.__pfSent=0;send({client_ua:u,client_platform:h.platform||base.client_platform,client_model:h.model||'',client_mobile:(h.mobile===true||h.mobile===false)?String(h.mobile):base.client_mobile,client_touch:t});")
+    append("}).catch(function(){});}}")
+    append("}catch(_){}})();</script>")
     append("</main></body></html>")
   }
 
@@ -516,6 +559,11 @@ class GuestServer(
     append(html)
     if (error != null) append("<div class=\"err\">$error</div>")
     append("<form method=\"post\" action=\"/login\">")
+    append("<input type=\"hidden\" name=\"client_ua\" value=\"\">")
+    append("<input type=\"hidden\" name=\"client_platform\" value=\"\">")
+    append("<input type=\"hidden\" name=\"client_model\" value=\"\">")
+    append("<input type=\"hidden\" name=\"client_mobile\" value=\"\">")
+    append("<input type=\"hidden\" name=\"client_touch\" value=\"\">")
     append("<input type=\"text\" name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>")
     append("<input type=\"password\" name=\"password\" placeholder=\"Password\" autocomplete=\"current-password\" required>")
     append("<button type=\"submit\">Sign in</button>")
@@ -552,6 +600,7 @@ class GuestServer(
 
   private fun finalize(plan: Plan, ip: String, session: IHTTPSession, cookie: String? = null): Response {
     val bytes = plan.body.toByteArray(Charsets.UTF_8).size.toLong()
+    val revokedIps = ArrayList<String>()
     val delayMs: Long = synchronized(lock) {
       val token = cookie ?: cookieToken(session)
       val username = plan.user ?: token?.let { sessions[it] }
@@ -562,11 +611,17 @@ class GuestServer(
       }
       if (username != null) {
         usage[username] = (usage[username] ?: 0L) + bytes
-        meterDelayMs(bytes, users[username]?.bandwidthMbps ?: DEFAULT_BANDWIDTH_MBPS)
+        val acct = users[username]
+        if (acct != null && quotaExceededLocked(acct, username)) {
+          revokedIps.addAll(revokeUserLocked(username))
+          if (ip !in revokedIps) revokedIps.add(ip)
+        }
+        meterDelayMs(bytes, acct?.bandwidthMbps ?: DEFAULT_BANDWIDTH_MBPS)
       } else {
         meterDelayMs(bytes, DEFAULT_BANDWIDTH_MBPS)
       }
     }
+    revokedIps.forEach { targetIp -> listener?.onClientRevoked(targetIp, "quota") }
     if (delayMs > 0) {
       try {
         Thread.sleep(delayMs)
@@ -576,6 +631,7 @@ class GuestServer(
     }
     val resp = htmlResponse(plan.status, plan.body)
     resp.addHeader("Cache-Control", "no-store")
+    resp.addHeader("Accept-CH", "Sec-CH-UA-Platform, Sec-CH-UA-Model, Sec-CH-UA-Mobile")
     if (cookie != null) {
       resp.addHeader("Set-Cookie", "$COOKIE_NAME=$cookie; Path=/; HttpOnly; SameSite=Lax")
     }
@@ -639,23 +695,55 @@ class GuestServer(
   private fun quotaExceededLocked(account: Account, username: String): Boolean =
     (usage[username] ?: 0L) >= quotaBytesLocked(account)
 
-  // --------------------------------------------------------------- devices
-
-  private fun deviceLocked(ip: String, ua: String): Device =
-    devices.getOrPut(ip) {
-      Device(
-        id = "dev-" + ip.replace('.', '-').replace(':', '-'),
-        name = guessName(ua),
-        ip = ip,
-        kind = guessKind(ua),
-        createdAt = System.currentTimeMillis(),
-      )
-    }.also { d ->
-      if (ua.isNotBlank() && (d.name == "Unknown device" || d.name == "Wi-Fi client")) {
-        d.name = guessName(ua)
-        d.kind = guessKind(ua)
+  private fun revokeUserLocked(uname: String): List<String> {
+    val targets = LinkedHashSet<String>()
+    authorizedIps.entries.forEach { (ip, user) ->
+      if (user == uname) targets.add(ip)
+    }
+    devices.values.forEach { d ->
+      if (d.user == uname) targets.add(d.ip)
+    }
+    val tokens = sessions.filterValues { it == uname }.keys.toList()
+    tokens.forEach { tok ->
+      sessions.remove(tok)
+      sessionIps.remove(tok)?.let { targets.add(it) }
+    }
+    targets.forEach { targetIp ->
+      authorizedIps.remove(targetIp)
+      devices[targetIp]?.let {
+        it.user = null
+        it.down = 0.0
+        it.up = 0.0
       }
     }
+    return targets.toList()
+  }
+
+  // --------------------------------------------------------------- devices
+
+  private fun deviceLocked(ip: String, sig: ClientSignal): Device {
+    val info = classifySignal(sig)
+    return devices.getOrPut(ip) {
+      Device(
+        id = "dev-" + ip.replace('.', '-').replace(':', '-'),
+        name = info.name,
+        ip = ip,
+        kind = info.kind,
+        createdAt = System.currentTimeMillis(),
+      ).apply {
+        recognitionScore = info.score
+      }
+    }.also { d ->
+      val shouldUpgrade =
+        info.score > d.recognitionScore ||
+          (info.score == d.recognitionScore && d.name == "Android phone" && info.name.startsWith("Android"))
+      if (shouldUpgrade && info.score > 0) {
+        d.name = info.name
+        d.kind = info.kind
+        d.recognitionScore = info.score
+      }
+    }
+  }
 
   private fun refreshRatesLocked(now: Long) {
     devices.values.forEach { d ->
@@ -797,26 +885,164 @@ class GuestServer(
     private val USERNAME_NE = Regex("""^user\.username != ["'][a-zA-Z0-9_.\-]{2,32}["']$""")
     private val BANDWIDTH = Regex("""^user\.bandwidth_mbps (<=|>=|<|>) \d+(\.\d+)?$""")
 
-    fun guessKind(ua: String): String = when {
-      ua.contains("iPad", true) || ua.contains("Tablet", true) -> "tablet-portrait-outline"
-      ua.contains("Android", true) && !ua.contains("Mobile", true) -> "tablet-portrait-outline"
-      ua.contains("iPhone", true) || ua.contains("Mobile", true) || ua.contains("Android", true) ->
-        "phone-portrait-outline"
-      else -> "laptop-outline"
+    data class ClientSignal(
+      val ua: String = "",
+      val platform: String = "",
+      val model: String = "",
+      val mobile: String = "",
+      val touchPoints: Int = -1,
+      val fromPortalJs: Boolean = false,
+      val isProbe: Boolean = false,
+    )
+
+    data class DeviceClassification(val name: String, val kind: String, val score: Int)
+
+    fun signalFromHeaders(headers: Map<String, String>, isProbe: Boolean = false): ClientSignal =
+      signalFromHeadersAndParams(headers, emptyMap(), isProbe)
+
+    fun signalFromHeadersAndParams(
+      headers: Map<String, String>,
+      params: Map<String, String>,
+      isProbe: Boolean = false,
+    ): ClientSignal {
+      fun hdr(key: String): String =
+        headers.entries.firstOrNull { it.key.equals(key, true) }?.value?.trim() ?: ""
+
+      val headerUa = hdr("user-agent")
+      val paramUa = params["client_ua"]?.trim().orEmpty()
+      val ua = if (paramUa.isNotBlank()) paramUa else headerUa
+      val platform = params["client_platform"]?.trim()?.ifBlank { null }
+        ?: hdr("sec-ch-ua-platform").trim('"')
+      val model = params["client_model"]?.trim()?.ifBlank { null }
+        ?: hdr("sec-ch-ua-model").trim('"')
+      val mobile = when (val rawMob = params["client_mobile"]?.trim()?.lowercase(Locale.ROOT)) {
+        "true", "false" -> rawMob
+        else -> when (hdr("sec-ch-ua-mobile").trim()) {
+          "?1" -> "true"
+          "?0" -> "false"
+          else -> ""
+        }
+      }
+      val touch = params["client_touch"]?.toIntOrNull() ?: -1
+      val fromJs =
+        paramUa.isNotBlank() || !params["client_platform"].isNullOrBlank() || !params["client_model"].isNullOrBlank()
+      return ClientSignal(
+        ua = ua,
+        platform = platform,
+        model = model,
+        mobile = mobile,
+        touchPoints = touch,
+        fromPortalJs = fromJs,
+        isProbe = isProbe,
+      )
     }
 
-    fun guessName(ua: String): String = when {
-      ua.isEmpty() -> "Unknown device"
-      ua.contains("iPhone", true) -> "iPhone"
-      ua.contains("iPad", true) -> "iPad"
-      ua.contains("Android", true) && ua.contains("Mobile", true) -> "Android phone"
-      ua.contains("Android", true) -> "Android tablet"
-      ua.contains("Windows", true) -> "Windows laptop"
-      ua.contains("Macintosh", true) || ua.contains("Mac OS", true) -> "Mac"
-      ua.contains("CrOS", true) -> "Chromebook"
-      ua.contains("Linux", true) -> "Linux device"
-      else -> "Guest device"
+    private fun extractAndroidModel(ua: String, chModel: String): String? {
+      val explicit = chModel.trim().trim('"')
+      if (explicit.isNotBlank() && !explicit.equals("K", true)) {
+        return explicit.take(36)
+      }
+      val m = Regex("""Android[^;)]*;\s*([^;)]+?)(?:\s+Build/|;|\))""", RegexOption.IGNORE_CASE).find(ua)
+        ?: return null
+      val candidate = m.groupValues[1].trim()
+      if (candidate.isBlank() || candidate.equals("K", true) || candidate.equals("wv", true) ||
+        candidate.startsWith("Linux", true) || candidate.startsWith("U", true)
+      ) {
+        return null
+      }
+      return candidate.take(36)
     }
+
+    fun classifySignal(sig: ClientSignal): DeviceClassification {
+      val ua = sig.ua
+      val plat = sig.platform
+      val hasAnySignal = ua.isNotBlank() || plat.isNotBlank() || sig.model.isNotBlank()
+      if (!hasAnySignal) {
+        return DeviceClassification("Unknown device", "laptop-outline", 0)
+      }
+
+      // 1. iPhone / iPad first
+      if (ua.contains("iPhone", true) || plat.equals("iPhone", true)) {
+        return DeviceClassification("iPhone", "phone-portrait-outline", 4)
+      }
+      if (ua.contains("iPad", true) || plat.equals("iPad", true)) {
+        return DeviceClassification("iPad", "tablet-portrait-outline", 4)
+      }
+      if (plat.equals("iOS", true)) {
+        return DeviceClassification("iOS device", "phone-portrait-outline", 3)
+      }
+
+      // 2. Android (MUST always win over generic "Linux" inside "(Linux; Android ...)")
+      val isAndroid =
+        plat.contains("Android", true) ||
+          ua.contains("Android", true) ||
+          ua.contains("Dalvik", true)
+      if (isAndroid) {
+        val model = extractAndroidModel(ua, sig.model)
+        val isTablet = sig.mobile == "false" || ua.contains("Tablet", true) ||
+          (ua.contains("Android", true) && !ua.contains("Mobile", true) && !ua.contains("Dalvik", true) && sig.mobile != "true")
+        val kind = if (isTablet) "tablet-portrait-outline" else "phone-portrait-outline"
+        val base = if (isTablet) "Android tablet" else "Android phone"
+        val name = if (model != null) "$base ($model)" else base
+        val score = when {
+          model != null -> 4
+          sig.fromPortalJs || !sig.isProbe -> 3
+          else -> 2
+        }
+        return DeviceClassification(name, kind, score)
+      }
+
+      // 3. Windows / macOS / ChromeOS
+      if (plat.contains("Win", true) || ua.contains("Windows", true)) {
+        return DeviceClassification(
+          "Windows laptop",
+          "laptop-outline",
+          if (sig.fromPortalJs || !sig.isProbe) 3 else 2,
+        )
+      }
+      if (plat.contains("Mac", true) || ua.contains("Macintosh", true) || ua.contains("Mac OS", true)) {
+        return DeviceClassification(
+          "Mac",
+          "laptop-outline",
+          if (sig.fromPortalJs || !sig.isProbe) 3 else 2,
+        )
+      }
+      if (plat.contains("Chrome OS", true) || ua.contains("CrOS", true)) {
+        return DeviceClassification(
+          "Chromebook",
+          "laptop-outline",
+          if (sig.fromPortalJs || !sig.isProbe) 3 else 2,
+        )
+      }
+
+      // 4. Desktop Linux vs captive probe background agents
+      // Note: Android NetworkMonitor / ConnectivityCheck often sends "X11; Linux x86_64" on /generate_204!
+      // Keep captive probe hits at low score (1) so real portal/JS Client-Hints immediately supersede them.
+      if (plat.contains("Linux", true) || ua.contains("Linux", true) || ua.contains("X11", true)) {
+        if (sig.isProbe && !sig.fromPortalJs) {
+          return DeviceClassification("Wi-Fi client", "phone-portrait-outline", 1)
+        }
+        if (sig.fromPortalJs && (sig.mobile == "true" || sig.touchPoints > 1) && !ua.contains("X11", true)) {
+          val model = sig.model.trim().trim('"').takeIf { it.isNotBlank() && !it.equals("K", true) }
+          val name = if (model != null) "Android phone ($model)" else "Mobile device"
+          return DeviceClassification(name, "phone-portrait-outline", 3)
+        }
+        return DeviceClassification(
+          "Linux device",
+          "laptop-outline",
+          if (sig.fromPortalJs) 4 else 2,
+        )
+      }
+
+      if (sig.isProbe) {
+        return DeviceClassification("Wi-Fi client", "phone-portrait-outline", 1)
+      }
+      return DeviceClassification("Guest device", "laptop-outline", 2)
+    }
+
+    fun guessKind(ua: String): String = classifySignal(ClientSignal(ua = ua)).kind
+
+    fun guessName(ua: String): String = classifySignal(ClientSignal(ua = ua)).name
 
     fun escape(s: String): String = s
       .replace("&", "&amp;")
@@ -864,6 +1090,7 @@ class GuestServer(
     var kind: String,
     val createdAt: Long,
   ) {
+    var recognitionScore: Int = 0
     var mac: String? = null
     var user: String? = null
     var down: Double = 0.0

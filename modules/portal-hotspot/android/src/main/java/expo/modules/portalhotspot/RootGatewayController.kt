@@ -30,6 +30,7 @@ class RootGatewayController(
   private var writer: BufferedWriter? = null
   private var readerThread: Thread? = null
   @Volatile private var stopped = false
+  private val allowedIps = java.util.Collections.synchronizedSet(HashSet<String>())
 
   fun start(ssid: String, band: String): ReadyInfo {
     stopped = false
@@ -100,14 +101,17 @@ class RootGatewayController(
   }
 
   fun allowClient(ip: String, mbps: Double) {
+    allowedIps.add(ip)
     send("ALLOW $ip $mbps")
   }
 
   fun revokeClient(ip: String) {
+    allowedIps.remove(ip)
     send("REVOKE $ip")
   }
 
   fun kickClient(ip: String) {
+    allowedIps.remove(ip)
     send("KICK $ip")
   }
 
@@ -117,6 +121,7 @@ class RootGatewayController(
 
   fun stop() {
     stopped = true
+    allowedIps.clear()
     send("STOP")
     runCatching { writer?.close() }
     writer = null
@@ -160,6 +165,14 @@ class RootGatewayController(
         if (quotaHit) {
           revokeClient(ip)
         }
+      }
+    }
+    // Reconcile iptables allowlist with GuestServer so every device sharing a capped or
+    // revoked username is cut off in the kernel on the very same tick.
+    val snapshotAllowed = synchronized(allowedIps) { allowedIps.toList() }
+    for (allowedIp in snapshotAllowed) {
+      if (!guestServer.isIpAuthorized(allowedIp)) {
+        revokeClient(allowedIp)
       }
     }
   }

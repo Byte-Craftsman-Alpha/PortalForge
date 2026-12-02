@@ -245,6 +245,146 @@ fun main() {
       }
       check(!server.authorizeClient("127.0.0.1").allowed) { "quota must revoke client automatically" }
       println("PASS proxy byte accounting & automatic quota cutoff")
+
+      // --- shared per-username cap revokes ALL logged-in devices -----------
+      val sharedEvents = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+      val sharedCfg = JSONObject()
+        .put("html", "<h1>Shared cap portal</h1>")
+        .put("rules", JSONArray(listOf("user.enabled", "user.within_quota")))
+        .put(
+          "users",
+          JSONArray().put(
+            JSONObject()
+              .put("name", "shareduser")
+              .put("hash", hash)
+              .put("salt", salt)
+              .put("enabled", true)
+              .put("quota", 0.0001) // ~107 KB total across ALL devices
+              .put("bandwidth", 10.0),
+          ),
+        )
+      val multiServer = GuestServer("127.0.0.1", sharedCfg, port = 18082)
+      multiServer.listener = object : GuestServer.Listener {
+        override fun onClientAuthenticated(ip: String, username: String) {}
+        override fun onClientRevoked(ip: String, reason: String) {
+          sharedEvents.add(ip to reason)
+        }
+        override fun onClientKicked(ip: String) {}
+      }
+      multiServer.start(3000, true)
+      try {
+        fun reqMulti(
+          path: String,
+          body: String? = null,
+          forward: String? = null,
+          ua: String = "",
+          extraHeaders: Map<String, String> = emptyMap(),
+        ): Int {
+          val conn = URL("http://127.0.0.1:18082$path").openConnection() as HttpURLConnection
+          conn.instanceFollowRedirects = false
+          if (forward != null) conn.setRequestProperty("X-Forwarded-For", forward)
+          if (ua.isNotEmpty()) conn.setRequestProperty("User-Agent", ua)
+          extraHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+          if (body != null) {
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            conn.outputStream.use { it.write(body.toByteArray()) }
+          }
+          val code = conn.responseCode
+          conn.disconnect()
+          return code
+        }
+
+        // Log in two different IPs under the exact same username
+        check(reqMulti("/login", "username=shareduser&password=$password", forward = "10.10.0.11") == 200)
+        check(reqMulti("/login", "username=shareduser&password=$password", forward = "10.10.0.12") == 200)
+        check(multiServer.isIpAuthorized("10.10.0.11") && multiServer.isIpAuthorized("10.10.0.12"))
+
+        // Device 1 consumes 60 KB -> both still authorized
+        check(!multiServer.recordExternalTraffic("10.10.0.11", null, 60_000L, 0L))
+        check(multiServer.isIpAuthorized("10.10.0.11") && multiServer.isIpAuthorized("10.10.0.12"))
+
+        // Device 2 consumes 60 KB -> combined > 107 KB -> BOTH devices MUST be revoked!
+        check(multiServer.recordExternalTraffic("10.10.0.12", null, 60_000L, 0L))
+        check(!multiServer.isIpAuthorized("10.10.0.11")) { "Device 1 must lose access when shared cap reached" }
+        check(!multiServer.isIpAuthorized("10.10.0.12")) { "Device 2 must lose access when shared cap reached" }
+        val revokedSet = sharedEvents.filter { it.second == "quota" }.map { it.first }.toSet()
+        check(revokedSet.containsAll(setOf("10.10.0.11", "10.10.0.12"))) {
+          "Both IPs must receive onClientRevoked('quota'), got $sharedEvents"
+        }
+        println("PASS shared per-username cap revokes ALL devices ($revokedSet)")
+
+        // --- device identification + captive portal UA/Client-Hints backup ---
+        // 1. AOSP NetworkMonitor /generate_204 probe spoofs X11; Linux x86_64
+        reqMulti(
+          "/generate_204",
+          forward = "10.30.0.21",
+          ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.32 Safari/537.36",
+        )
+        // 2. Samsung CaptivePortalLogin / browser subsequently opens / and posts /client-info
+        reqMulti(
+          "/",
+          forward = "10.30.0.21",
+          ua = "Mozilla/5.0 (Linux; Android 13; SM-A217F Build/TP1A.220624.014) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        )
+        reqMulti(
+          "/client-info",
+          body = "client_ua=Mozilla%2F5.0+(Linux%3B+Android+13%3B+SM-A217F)+Mobile&client_platform=Android&client_model=SM-A217F&client_mobile=true&client_touch=5",
+          forward = "10.30.0.21",
+        )
+        // 3. Genuine Linux desktop laptop connects cleanly
+        reqMulti(
+          "/",
+          forward = "10.30.0.22",
+          ua = "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0",
+        )
+        reqMulti(
+          "/client-info",
+          body = "client_ua=Mozilla%2F5.0+(X11%3B+Linux+x86_64)+Firefox%2F131.0&client_platform=Linux&client_mobile=false&client_touch=0",
+          forward = "10.30.0.22",
+        )
+        // 4. Desktop-mode browser on Android with Sec-CH-UA-Platform header
+        // (Use a raw Socket because JDK HttpURLConnection strips Sec-* restricted headers by default.)
+        Socket("127.0.0.1", 18082).use { chSock ->
+          val rawReq = (
+            "GET / HTTP/1.1\r\n" +
+              "Host: 127.0.0.1:18082\r\n" +
+              "X-Forwarded-For: 10.30.0.23\r\n" +
+              "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36\r\n" +
+              "Sec-CH-UA-Platform: \"Android\"\r\n" +
+              "Sec-CH-UA-Model: \"Pixel 8\"\r\n" +
+              "Sec-CH-UA-Mobile: ?1\r\n" +
+              "Connection: close\r\n\r\n"
+            ).toByteArray()
+          chSock.getOutputStream().write(rawReq)
+          chSock.getOutputStream().flush()
+          chSock.getInputStream().readBytes()
+        }
+
+        val multiSnap = multiServer.snapshot()
+        val devByIp = (0 until multiSnap.length())
+          .map { multiSnap.getJSONObject(it) }
+          .associateBy { it.getString("ip") }
+        val androidDev = devByIp.getValue("10.30.0.21")
+        val linuxDev = devByIp.getValue("10.30.0.22")
+        val chAndroidDev = devByIp.getValue("10.30.0.23")
+        check(androidDev.getString("name").contains("Android") && androidDev.getString("name").contains("SM-A217F")) {
+          "Expected Samsung Android name, got ${androidDev.getString("name")}"
+        }
+        check(androidDev.getString("kind") == "phone-portrait-outline") {
+          "Expected phone icon for Android, got ${androidDev.getString("kind")}"
+        }
+        check(linuxDev.getString("name") == "Linux device" && linuxDev.getString("kind") == "laptop-outline") {
+          "Expected Linux laptop classification, got $linuxDev"
+        }
+        check(chAndroidDev.getString("name").contains("Android") && chAndroidDev.getString("kind") == "phone-portrait-outline") {
+          "Expected Client-Hints Android classification, got $chAndroidDev"
+        }
+        println("PASS device identification distinguishes Android vs Linux after probe + portal UA/Client-Hints")
+      } finally {
+        multiServer.stop()
+      }
     } finally {
       proxy.stop()
       dummyOrigin.close()

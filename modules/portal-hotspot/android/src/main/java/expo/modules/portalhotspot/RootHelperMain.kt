@@ -44,6 +44,7 @@ object RootHelperMain {
 
   private val authorizedClients = ConcurrentHashMap<String, ClientRule>()
   private val tcSlotByIp = ConcurrentHashMap<String, Int>()
+  private val fwLock = Any()
   private var nextTcSlot = 10
 
   @Volatile private var running = true
@@ -56,7 +57,7 @@ object RootHelperMain {
   @Volatile private var dnsSocket: DatagramSocket? = null
   private val dnsPool = Executors.newCachedThreadPool()
 
-  private var prevCounters = HashMap<String, Pair<Long, Long>>() // ip -> (upBytes, downBytes)
+  private val prevCounters = ConcurrentHashMap<String, Pair<Long, Long>>() // ip -> (upBytes, downBytes)
 
   private data class ClientRule(val ip: String, val mbps: Double, val slot: Int)
 
@@ -382,6 +383,7 @@ object RootHelperMain {
     sh("iptables -t nat -A PF_NAT_PRE -p tcp --dport 80 -j REDIRECT --to-ports $PORTAL_PORT")
 
     // Default block/fast-fail rules at bottom of PF_FWD (authed clients get inserted at top!)
+    sh("iptables -A PF_FWD -i $apIface -p tcp --dport 80 -j REJECT --reject-with tcp-reset")
     sh("iptables -A PF_FWD -i $apIface -p tcp --dport 443 -j REJECT --reject-with tcp-reset")
     sh("iptables -A PF_FWD -i $apIface -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
     sh("iptables -A PF_FWD -i $apIface -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable")
@@ -417,40 +419,45 @@ object RootHelperMain {
   }
 
   private fun allowClient(ip: String, mbps: Double) {
-    val slot = tcSlotByIp.computeIfAbsent(ip) { nextTcSlot++ }
-    authorizedClients[ip] = ClientRule(ip, mbps, slot)
+    synchronized(fwLock) {
+      val slot = tcSlotByIp.computeIfAbsent(ip) { nextTcSlot++ }
+      authorizedClients[ip] = ClientRule(ip, mbps, slot)
 
-    // Remove any existing rules for this IP first to prevent duplicates
-    removeIpFirewallRules(ip)
+      // Remove any existing rules for this IP first to prevent duplicates
+      removeIpFirewallRules(ip)
 
-    // Bypass port 80 captive redirect (inserted right after the two DNS rules = index 3)
-    sh("iptables -t nat -I PF_NAT_PRE 3 -s $ip -j RETURN")
+      // Bypass port 80 captive redirect (inserted right after the two DNS rules = index 3)
+      sh("iptables -t nat -I PF_NAT_PRE 3 -s $ip -j RETURN")
 
-    // Allow + count upload & download in PF_FWD at top of chain
-    sh("iptables -I PF_FWD 1 -i $apIface -s $ip -j ACCEPT")
-    sh("iptables -I PF_FWD 2 -o $apIface -d $ip -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+      // Allow + count upload & download in PF_FWD at top of chain
+      sh("iptables -I PF_FWD 1 -i $apIface -s $ip -j ACCEPT")
+      sh("iptables -I PF_FWD 2 -o $apIface -d $ip -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
 
-    // Apply tc download & upload bandwidth limits
-    if (tcSupported) {
-      val rateStr = formatTcRate(mbps)
-      sh("tc filter del dev $apIface parent 1: prio $slot 2>/dev/null || true")
-      sh("tc class replace dev $apIface parent 1: classid 1:$slot htb rate $rateStr ceil $rateStr 2>/dev/null || true")
-      sh("tc filter replace dev $apIface protocol ip parent 1: prio $slot u32 match ip dst $ip/32 flowid 1:$slot 2>/dev/null || true")
+      // Apply tc download & upload bandwidth limits
+      if (tcSupported) {
+        val rateStr = formatTcRate(mbps)
+        sh("tc filter del dev $apIface parent 1: prio $slot 2>/dev/null || true")
+        sh("tc class replace dev $apIface parent 1: classid 1:$slot htb rate $rateStr ceil $rateStr 2>/dev/null || true")
+        sh("tc filter replace dev $apIface protocol ip parent 1: prio $slot u32 match ip dst $ip/32 flowid 1:$slot 2>/dev/null || true")
 
-      // Ingress upload policing
-      sh("tc filter del dev $apIface parent ffff: prio $slot 2>/dev/null || true")
-      sh("tc filter replace dev $apIface parent ffff: protocol ip prio $slot u32 match ip src $ip/32 police rate $rateStr burst 128k drop flowid :1 2>/dev/null || true")
+        // Ingress upload policing
+        sh("tc filter del dev $apIface parent ffff: prio $slot 2>/dev/null || true")
+        sh("tc filter replace dev $apIface parent ffff: protocol ip prio $slot u32 match ip src $ip/32 police rate $rateStr burst 128k drop flowid :1 2>/dev/null || true")
+      }
     }
   }
 
   private fun revokeClient(ip: String) {
-    val rule = authorizedClients.remove(ip)
-    removeIpFirewallRules(ip)
-    prevCounters.remove(ip)
-    if (tcSupported && rule != null) {
-      sh("tc filter del dev $apIface parent 1: prio ${rule.slot} 2>/dev/null || true")
-      sh("tc class del dev $apIface parent 1: classid 1:${rule.slot} 2>/dev/null || true")
-      sh("tc filter del dev $apIface parent ffff: prio ${rule.slot} 2>/dev/null || true")
+    synchronized(fwLock) {
+      val rule = authorizedClients.remove(ip)
+      removeIpFirewallRules(ip)
+      prevCounters.remove(ip)
+      sh("conntrack -D -s $ip 2>/dev/null || true; conntrack -D -d $ip 2>/dev/null || true")
+      if (tcSupported && rule != null) {
+        sh("tc filter del dev $apIface parent 1: prio ${rule.slot} 2>/dev/null || true")
+        sh("tc class del dev $apIface parent 1: classid 1:${rule.slot} 2>/dev/null || true")
+        sh("tc filter del dev $apIface parent ffff: prio ${rule.slot} 2>/dev/null || true")
+      }
     }
   }
 
@@ -493,7 +500,10 @@ object RootHelperMain {
 
     // Parse `iptables -L PF_FWD -v -n -x`
     val currentCounts = HashMap<String, Pair<Long, Long>>() // ip -> (upBytes, downBytes)
-    shOut("iptables -L PF_FWD -v -n -x 2>/dev/null || true").lineSequence().forEach { line ->
+    val fwOut = synchronized(fwLock) {
+      shOut("iptables -L PF_FWD -v -n -x 2>/dev/null || true")
+    }
+    fwOut.lineSequence().forEach { line ->
       val cols = line.trim().split(Regex("\\s+"))
       // Format: pkts bytes target prot opt in out source destination ...
       if (cols.size >= 9 && cols[2] == "ACCEPT") {

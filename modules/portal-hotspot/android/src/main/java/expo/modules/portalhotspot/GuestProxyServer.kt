@@ -108,6 +108,8 @@ class GuestProxyServer(
       val target = parts[1]
       val version = parts[2]
 
+      guestServer.observeHttpClient(ip, req.headers, isProbe = false)
+
       val auth = guestServer.authorizeClient(ip)
       if (!auth.allowed || auth.username == null) {
         if (method == "CONNECT") {
