@@ -2,6 +2,12 @@
 
 [← Back to README](README.md)
 
+## v1.0.3 — UI Polish: Card Text Wrapping & Flush Table Corners
+
+### UI & Layout Fixes
+- **Flush Table Containers & Bottom Corner Radius:** Fixed empty-state table containers (`ListEmptyComponent`) and final row borders across **Overview** and **Connected devices** so headers and rows/empty states share continuous `13px` bottom corners without a pinched middle notch.
+- **Prevented Horizontal Text Overflow into Card Padding:** Added flex-shrinking constraints (`flex: 1` / `flexShrink: 1`) on card headings and key-value rows across **Authentication** (`Quick rule snippets & custom denial message`, `Local records directory`), **Portal editor** (`Custom captive portal fields`, `Template guide`), **Overview** (`Network traffic`, `Access overview`, `Connected devices`), **Settings** (`Network environment`), and **Device details**.
+
 ## v1.0.2 — Quota Controls, Instant Native User Saves, Custom Validation Rules & Fluid UI
 
 ### New Features

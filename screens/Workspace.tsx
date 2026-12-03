@@ -228,20 +228,24 @@ export function Devices() {
           </Panel>
         </>
       }
-      renderItem={({ item }) => (
+      renderItem={({ item, index }) => (
         <View
           style={{
             backgroundColor: t.panel,
             borderColor: t.border,
             borderLeftWidth: 1,
             borderRightWidth: 1,
+            borderBottomWidth: index === data.length - 1 ? 1 : 0,
+            borderBottomLeftRadius: index === data.length - 1 ? 13 : 0,
+            borderBottomRightRadius: index === data.length - 1 ? 13 : 0,
+            overflow: "hidden",
           }}
         >
           <DeviceRow d={item} full />
         </View>
       )}
       ListEmptyComponent={
-        <Panel>
+        <Panel style={{ borderTopLeftRadius: 0, borderTopRightRadius: 0 }}>
           <Empty
             icon="search-outline"
             title="No devices found"
@@ -767,7 +771,7 @@ export function Editor({ auth = false }: { auth?: boolean }) {
         {(!compact || mobileTab === "Preview") && (
           <Panel style={{ flex: 1, padding: 19, gap: 14 }}>
             <Row style={{ justifyContent: "space-between" }}>
-              <T weight="bold" size={14}>
+              <T weight="bold" size={14} style={{ flex: 1 }}>
                 {auth ? "Policy inspector" : "Live preview"}
               </T>
               <I
@@ -790,7 +794,9 @@ export function Editor({ auth = false }: { auth?: boolean }) {
                       color={t.mint}
                       size={17}
                     />
-                    <T size={12}>{line}</T>
+                    <T size={12} style={{ flex: 1 }}>
+                      {line}
+                    </T>
                   </Row>
                 ))}
                 <Notice>
@@ -873,13 +879,11 @@ export function Editor({ auth = false }: { auth?: boolean }) {
       {auth ? (
         <>
           <Panel style={{ padding: 20, marginTop: 17, gap: 12 }}>
-            <Row style={{ justifyContent: "space-between" }}>
-              <Row>
-                <I name="flash-outline" color={t.purple} />
-                <T size={14} weight="bold">
-                  Quick rule snippets &amp; custom denial message
-                </T>
-              </Row>
+            <Row style={{ flex: 1, minWidth: 0 }}>
+              <I name="flash-outline" color={t.purple} />
+              <T size={14} weight="bold" style={{ flex: 1 }}>
+                Quick rule snippets &amp; custom denial message
+              </T>
             </Row>
             <Row wrap gap={6}>
               {[
@@ -907,7 +911,7 @@ export function Editor({ auth = false }: { auth?: boolean }) {
           </Panel>
           <Panel style={{ padding: 20, marginTop: 15, gap: 12 }}>
             <Row wrap style={{ justifyContent: "space-between", alignItems: "center" }}>
-              <Row style={{ flex: 1, minWidth: 180 }}>
+              <Row style={{ flex: 1, minWidth: 140 }}>
                 <I name="server-outline" color={t.purple} />
                 <T size={14} weight="bold" style={{ flex: 1 }}>
                   Local records directory (CSV database)
@@ -984,10 +988,10 @@ export function Editor({ auth = false }: { auth?: boolean }) {
         </>
       ) : (
         <Panel style={{ padding: 20, marginTop: 17, gap: 12 }}>
-          <Row style={{ justifyContent: "space-between" }}>
-            <Row>
+          <Row wrap style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <Row style={{ flex: 1, minWidth: 0 }}>
               <I name="list-outline" color={t.purple} />
-              <T size={14} weight="bold">
+              <T size={14} weight="bold" style={{ flex: 1 }}>
                 Custom captive portal fields
               </T>
             </Row>
@@ -1084,7 +1088,7 @@ export function Editor({ auth = false }: { auth?: boolean }) {
             name={auth ? "terminal-outline" : "book-outline"}
             color={t.purple}
           />
-          <T size={14} weight="bold">
+          <T size={14} weight="bold" style={{ flex: 1 }}>
             {auth ? "Policy reference" : "Template guide"}
           </T>
         </Row>
@@ -1248,11 +1252,19 @@ export function Settings() {
                 : "Idle",
             ],
           ].map(([a, b]) => (
-            <Row key={a} style={{ justifyContent: "space-between" }}>
+            <Row
+              key={a}
+              wrap
+              style={{ justifyContent: "space-between", alignItems: "flex-start" }}
+            >
               <T color={t.muted} size={12}>
                 {a}
               </T>
-              <T size={12} weight="semi">
+              <T
+                size={12}
+                weight="semi"
+                style={{ flexShrink: 1, textAlign: "right" }}
+              >
                 {b}
               </T>
             </Row>

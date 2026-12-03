@@ -829,11 +829,23 @@ function DialogContent() {
                 fv,
               ]),
             ].map(([a, b]) => (
-              <Row key={a} style={{ justifyContent: "space-between" }}>
+              <Row
+                key={a}
+                wrap
+                style={{
+                  justifyContent: "space-between",
+                  alignItems: "flex-start",
+                }}
+              >
                 <T size={12} color={t.muted}>
                   {a}
                 </T>
-                <T size={12}>{b}</T>
+                <T
+                  size={12}
+                  style={{ flexShrink: 1, textAlign: "right" }}
+                >
+                  {b}
+                </T>
               </Row>
             ))}
             {bridge && (

@@ -495,8 +495,8 @@ export const Charts = React.memo(function Charts() {
     <View style={{ flexDirection: compact ? "column" : "row", gap: 14 }}>
       <Panel style={{ flex: 1.93, padding: 18, zIndex: 2 }}>
         <Row style={{ justifyContent: "space-between" }}>
-          <Row gap={9}>
-            <T size={16} weight="bold">
+          <Row gap={9} style={{ flex: 1, minWidth: 0 }}>
+            <T size={16} weight="bold" style={{ flexShrink: 1 }}>
               Network traffic
             </T>
             <Badge
@@ -582,7 +582,7 @@ export const Charts = React.memo(function Charts() {
       </Panel>
       <Panel style={{ flex: 1, padding: 18 }}>
         <Row style={{ justifyContent: "space-between" }}>
-          <T size={16} weight="bold">
+          <T size={16} weight="bold" style={{ flex: 1 }}>
             Access overview
           </T>
           <I name="shield-checkmark-outline" size={17} color={t.faint} />
@@ -676,8 +676,8 @@ export default function Overview() {
                 paddingVertical: 15,
               }}
             >
-              <Row gap={9}>
-                <T size={16} weight="bold">
+              <Row gap={9} style={{ flex: 1, minWidth: 0 }}>
+                <T size={16} weight="bold" style={{ flexShrink: 1 }}>
                   Connected devices
                 </T>
                 <Badge
@@ -714,15 +714,16 @@ export default function Overview() {
             borderRightWidth: 1,
             borderBottomWidth: index === data.length - 1 ? 1 : 0,
             borderColor: t.border,
-            borderBottomLeftRadius: index === data.length - 1 ? 12 : 0,
-            borderBottomRightRadius: index === data.length - 1 ? 12 : 0,
+            borderBottomLeftRadius: index === data.length - 1 ? 13 : 0,
+            borderBottomRightRadius: index === data.length - 1 ? 13 : 0,
+            overflow: "hidden",
           }}
         >
           <DeviceRow d={item} />
         </View>
       )}
       ListEmptyComponent={
-        <Panel>
+        <Panel style={{ borderTopLeftRadius: 0, borderTopRightRadius: 0 }}>
           <Empty
             title="No connected devices"
             detail="Start a session or join the temporary network."
