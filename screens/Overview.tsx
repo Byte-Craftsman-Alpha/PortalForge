@@ -21,6 +21,7 @@ import {
   useT,
   Empty,
   Label,
+  UptimeText,
 } from "../components/ui";
 import { Terrain, TrafficChart, Donut, Spark } from "../components/charts";
 export function PageHead({ title, sub, action }: any) {
@@ -76,7 +77,13 @@ export function Status({
     />
   );
 }
-export function DeviceRow({ d, full = false }: { d: Device; full?: boolean }) {
+export const DeviceRow = React.memo(function DeviceRow({
+  d,
+  full = false,
+}: {
+  d: Device;
+  full?: boolean;
+}) {
   const { show, compact, wide } = useApp();
   const t = useT();
   return (
@@ -91,7 +98,7 @@ export function DeviceRow({ d, full = false }: { d: Device; full?: boolean }) {
       }}
     >
       <Row gap={10}>
-        <Row gap={11} style={{ flex: 2.1, minWidth: 125 }}>
+        <Row gap={11} style={{ flex: compact ? 1 : 2.1, minWidth: 115 }}>
           <View
             style={{
               width: 32,
@@ -120,7 +127,13 @@ export function DeviceRow({ d, full = false }: { d: Device; full?: boolean }) {
             </T>
           </View>
         )}
-        <View style={{ flex: 1.4 }}>
+        <View
+          style={
+            compact
+              ? { flexShrink: 0, alignItems: "flex-end" }
+              : { flex: 1.4 }
+          }
+        >
           <Status auth={!!d.user} connected={d.connected} />
         </View>
         {!compact && (
@@ -143,7 +156,7 @@ export function DeviceRow({ d, full = false }: { d: Device; full?: boolean }) {
       </Row>
     </Click>
   );
-}
+});
 export function TableHead() {
   const t = useT(),
     { compact, wide } = useApp();
@@ -158,32 +171,57 @@ export function TableHead() {
         borderColor: t.border,
       }}
     >
-      {[
-        ["DEVICE", 2.1],
-        ...(!compact ? [["USERNAME", 1.25]] : []),
-        ["ACCESS STATUS", 1.4],
-        ...(!compact ? [["TRANSFER", 0.9]] : []),
-        ...(wide ? [["TRAFFIC", 1]] : []),
-      ].map(([name, flex]) => (
-        <View
-          key={String(name)}
-          style={{ flex: Number(flex), minWidth: name === "DEVICE" ? 125 : 0 }}
-        >
-          <T
-            size={8}
-            weight="bold"
-            color={t.faint}
-            style={{ letterSpacing: 1.1 }}
+      {compact ? (
+        <>
+          <View style={{ flex: 1, minWidth: 115 }}>
+            <T
+              size={8}
+              weight="bold"
+              color={t.faint}
+              style={{ letterSpacing: 1.1 }}
+            >
+              DEVICE
+            </T>
+          </View>
+          <View style={{ flexShrink: 0, alignItems: "flex-end" }}>
+            <T
+              size={8}
+              weight="bold"
+              color={t.faint}
+              style={{ letterSpacing: 1.1 }}
+            >
+              ACCESS STATUS
+            </T>
+          </View>
+        </>
+      ) : (
+        [
+          ["DEVICE", 2.1],
+          ["USERNAME", 1.25],
+          ["ACCESS STATUS", 1.4],
+          ["TRANSFER", 0.9],
+          ...(wide ? [["TRAFFIC", 1]] : []),
+        ].map(([name, flex]) => (
+          <View
+            key={String(name)}
+            style={{ flex: Number(flex), minWidth: name === "DEVICE" ? 115 : 0 }}
           >
-            {name}
-          </T>
-        </View>
-      ))}
+            <T
+              size={8}
+              weight="bold"
+              color={t.faint}
+              style={{ letterSpacing: 1.1 }}
+            >
+              {name}
+            </T>
+          </View>
+        ))
+      )}
       <View style={{ width: 14 }} />
     </Row>
   );
 }
-export function Metrics() {
+export const Metrics = React.memo(function Metrics() {
   const { s, compact } = useApp(),
     t = useT();
   const ds = s.devices.filter((d) => d.connected && s.active);
@@ -307,15 +345,9 @@ export function Metrics() {
       ))}
     </View>
   );
-}
-export function Hero() {
+});
+export const Hero = React.memo(function Hero() {
   const { s, show, compact } = useApp();
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!s.active) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [s.active]);
   const active = s.active;
   return (
     <View
@@ -410,11 +442,18 @@ export function Hero() {
           </T>
         </Row>
         <Row gap={compact ? 14 : 23} wrap style={{ marginTop: 17 }}>
+          <Row gap={7}>
+            <I name="time-outline" size={13} color="#aaa3bd" />
+            <UptimeText
+              since={s.since}
+              active={active}
+              prefix="Uptime  "
+              fallback="Uptime  —"
+              size={10}
+              color="#c3bdd1"
+            />
+          </Row>
           {[
-            [
-              "time-outline",
-              `Uptime  ${active ? duration(now - s.since) : "—"}`,
-            ],
             ["cellular-outline", s.band],
             [
               "shield-checkmark-outline",
@@ -424,14 +463,14 @@ export function Hero() {
                   ? "Open Wi-Fi"
                   : "WPA2 + Proxy",
             ],
-          ].map(([i, v], n) => (
+          ].map(([i, v]) => (
             <Row
               gap={7}
               key={i}
               style={{
-                borderLeftWidth: n ? 1 : 0,
+                borderLeftWidth: 1,
                 borderColor: "#4b465a",
-                paddingLeft: n ? (compact ? 12 : 20) : 0,
+                paddingLeft: compact ? 12 : 20,
               }}
             >
               <I name={i} size={13} color="#aaa3bd" />
@@ -444,8 +483,8 @@ export function Hero() {
       </LinearGradient>
     </View>
   );
-}
-export function Charts() {
+});
+export const Charts = React.memo(function Charts() {
   const { s, compact, show } = useApp(),
     t = useT();
   const [range, setRange] = useState(30),
@@ -581,7 +620,7 @@ export function Charts() {
       </Panel>
     </View>
   );
-}
+});
 export default function Overview() {
   const { s, show, go, compact, refresh } = useApp(),
     t = useT();

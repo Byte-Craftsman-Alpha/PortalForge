@@ -16,7 +16,6 @@ export type AppCtx = {
   modal: Dialog | null;
   notify: (m: string) => void;
   go: (p: Page) => void;
-  now: number;
   wide: boolean;
   compact: boolean;
   refresh: () => Promise<void>;

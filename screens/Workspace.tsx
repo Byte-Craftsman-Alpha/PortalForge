@@ -8,7 +8,9 @@ import {
   useWindowDimensions,
   KeyboardAvoidingView,
   Linking,
+  Switch,
 } from "react-native";
+import Reanimated, { FadeIn, LinearTransition } from "react-native-reanimated";
 import { useApp } from "../lib/context";
 import { PageHead, DeviceRow, TableHead } from "./Overview";
 import {
@@ -25,6 +27,7 @@ import {
   Field,
   Notice,
   Label,
+  IconBtn,
 } from "../components/ui";
 import {
   log,
@@ -32,8 +35,15 @@ import {
   usage,
   DEFAULT_HTML,
   DEFAULT_PY,
+  DEFAULT_WEBHOOK,
   policyParts,
   safeHtml,
+  addQuotaMB,
+  newId,
+  fieldKeyError,
+  parseCsvDirectory,
+  directoryToCsv,
+  PortalField,
 } from "../lib/model";
 import { bridge } from "../lib/bridge";
 export function Shell({ children }: any) {
@@ -243,13 +253,45 @@ export function Devices() {
   );
 }
 export function Users() {
-  const { s, compact, show, refresh } = useApp(),
+  const { s, set, notify, compact, show, refresh } = useApp(),
     t = useT(),
     [q, Q] = useState(""),
     [r, R] = useState(false);
   const data = s.users.filter((u) =>
     (u.name + " " + u.display).toLowerCase().includes(q.toLowerCase()),
   );
+  const quickTopUp = (uId: string, uName: string, currentQuota: number, addMB: number) => {
+    const nextQuota = addQuotaMB(currentQuota, addMB);
+    set((a) =>
+      log(
+        {
+          ...a,
+          users: a.users.map((x) =>
+            x.id === uId ? { ...x, quota: nextQuota } : x,
+          ),
+        },
+        "Quota topped up",
+        `+${addMB} MB added for ${uName} (new cap ${nextQuota} GB).`,
+      ),
+    );
+    notify(`Added +${addMB} MB to ${uName}.`);
+  };
+  const quickReset = async (uId: string, uName: string, quotaGB: number) => {
+    if (s.active && bridge) {
+      await bridge.resetUserUsage(uName).catch(() => {});
+    }
+    set((a) =>
+      log(
+        {
+          ...a,
+          usageMB: { ...(a.usageMB || {}), [uId]: 0 },
+        },
+        "Data usage reset",
+        `${uName} usage counter reset to 0 MB (cap ${quotaGB} GB).`,
+      ),
+    );
+    notify(`Reset usage to 0 MB for ${uName}.`);
+  };
   return (
     <FlatList
       contentContainerStyle={{ padding: compact ? 17 : 27, paddingBottom: 32 }}
@@ -298,81 +340,123 @@ export function Users() {
       }
       renderItem={({ item: u, index }) => {
         const used = usage(s, u.name);
+        const pct = Math.min(100, (used / Math.max(0.0001, u.quota * 1024)) * 100);
+        const metaEntries = Object.entries(u.meta || {});
         return (
-          <Panel style={{ marginBottom: 10, padding: compact ? 14 : 18 }}>
-            <Row wrap gap={16}>
-              <Row style={{ flex: 1.7, minWidth: 170 }} gap={12}>
-                <View
-                  style={{
-                    width: 38,
-                    height: 38,
-                    borderRadius: 12,
-                    backgroundColor: index % 2 ? t.mintBg : t.purpleBg,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <T
-                    size={13}
-                    weight="bold"
-                    color={index % 2 ? t.mint : t.purple}
-                  >
-                    {(u.display || u.name)
-                      .split(/[ .]/)
-                      .map((v) => v[0])
-                      .slice(0, 2)
-                      .join("")
-                      .toUpperCase()}
-                  </T>
-                </View>
-                <View>
-                  <T size={13} weight="bold">
-                    {u.display || u.name}
-                  </T>
-                  <T size={11} color={t.muted}>
-                    @{u.name}
-                  </T>
-                </View>
-              </Row>
-              <View style={{ flex: 1, minWidth: 95, gap: 4 }}>
-                <Label>BANDWIDTH</Label>
-                <T size={13}>{u.bandwidth} Mbps</T>
-              </View>
-              <View style={{ flex: 1.4, minWidth: 125, gap: 5 }}>
-                <Label>DATA QUOTA</Label>
-                <T size={11} color={t.muted}>
-                  {bytes(used)} / {u.quota} GB
-                </T>
-                <View
-                  style={{
-                    height: 4,
-                    backgroundColor: t.raised,
-                    borderRadius: 3,
-                  }}
-                >
+          <Reanimated.View
+            entering={FadeIn.duration(160)}
+            layout={LinearTransition.springify().damping(20).stiffness(240)}
+          >
+            <Panel style={{ marginBottom: 10, padding: compact ? 14 : 18 }}>
+              <Row wrap gap={16}>
+                <Row style={{ flex: 1.7, minWidth: 170 }} gap={12}>
                   <View
                     style={{
-                      width: `${Math.min(100, (used / (u.quota * 1024)) * 100)}%`,
-                      height: 4,
-                      borderRadius: 3,
-                      backgroundColor: t.accent,
+                      width: 38,
+                      height: 38,
+                      borderRadius: 12,
+                      backgroundColor: index % 2 ? t.mintBg : t.purpleBg,
+                      alignItems: "center",
+                      justifyContent: "center",
                     }}
-                  />
+                  >
+                    <T
+                      size={13}
+                      weight="bold"
+                      color={index % 2 ? t.mint : t.purple}
+                    >
+                      {(u.display || u.name)
+                        .split(/[ .]/)
+                        .map((v) => v[0])
+                        .slice(0, 2)
+                        .join("")
+                        .toUpperCase()}
+                    </T>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <T size={13} weight="bold">
+                      {u.display || u.name}
+                    </T>
+                    <T size={11} color={t.muted}>
+                      @{u.name}
+                    </T>
+                    {(metaEntries.length > 0 || !!u.customRule) && (
+                      <Row wrap gap={4} style={{ marginTop: 4 }}>
+                        {metaEntries.map(([k, v]) => (
+                          <Badge
+                            key={k}
+                            dot={false}
+                            text={`${k}: ${v}`}
+                            fill={t.raised}
+                            color={t.muted}
+                          />
+                        ))}
+                        {!!u.customRule && (
+                          <Badge
+                            dot={false}
+                            text="Custom rule"
+                            fill={t.purpleBg}
+                            color={t.purple}
+                          />
+                        )}
+                      </Row>
+                    )}
+                  </View>
+                </Row>
+                <View style={{ flex: 1, minWidth: 95, gap: 4 }}>
+                  <Label>BANDWIDTH</Label>
+                  <T size={13}>{u.bandwidth} Mbps</T>
                 </View>
-              </View>
-              <Badge
-                text={u.enabled ? "Enabled" : "Paused"}
-                color={u.enabled ? t.mint : t.gold}
-                fill={u.enabled ? t.mintBg : t.raised}
-              />
-              <Button
-                small
-                label="Edit"
-                icon="create-outline"
-                onPress={() => show({ type: "user", id: u.id })}
-              />
-            </Row>
-          </Panel>
+                <View style={{ flex: 1.4, minWidth: 125, gap: 5 }}>
+                  <Label>DATA QUOTA</Label>
+                  <T size={11} color={t.muted}>
+                    {bytes(used)} / {u.quota} GB
+                  </T>
+                  <View
+                    style={{
+                      height: 4,
+                      backgroundColor: t.raised,
+                      borderRadius: 3,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: `${pct}%`,
+                        height: 4,
+                        borderRadius: 3,
+                        backgroundColor: pct >= 100 ? t.gold : t.accent,
+                      }}
+                    />
+                  </View>
+                </View>
+                <Badge
+                  text={u.enabled ? "Enabled" : "Paused"}
+                  color={u.enabled ? t.mint : t.gold}
+                  fill={u.enabled ? t.mintBg : t.raised}
+                />
+                <Row wrap gap={6}>
+                  <Button
+                    small
+                    label="+50 MB"
+                    icon="add-circle-outline"
+                    onPress={() => quickTopUp(u.id, u.name, u.quota, 50)}
+                  />
+                  <Button
+                    small
+                    label="Reset"
+                    icon="refresh-outline"
+                    onPress={() => void quickReset(u.id, u.name, u.quota)}
+                  />
+                  <Button
+                    small
+                    label="Edit"
+                    icon="create-outline"
+                    onPress={() => show({ type: "user", id: u.id })}
+                  />
+                </Row>
+              </Row>
+            </Panel>
+          </Reanimated.View>
         );
       }}
       ListEmptyComponent={
@@ -423,29 +507,122 @@ export function Editor({ auth = false }: { auth?: boolean }) {
   const original = auth ? s.python : s.html;
   const [draft, D] = useState(original),
     [err, E] = useState(""),
-    [mobileTab, M] = useState("Editor");
-  const dirty = original !== draft;
+    [mobileTab, M] = useState("Editor"),
+    [fieldsDraft, setFieldsDraft] = useState<PortalField[]>(
+      () => s.portalFields || [],
+    ),
+    [newKey, setNewKey] = useState(""),
+    [newLabel, setNewLabel] = useState(""),
+    [newType, setNewType] = useState<"text" | "number">("text"),
+    [newReq, setNewReq] = useState(true),
+    [denialMsg, setDenialMsg] = useState(s.denialMessage || ""),
+    [csvDraft, setCsvDraft] = useState(() =>
+      directoryToCsv(s.directory || []),
+    ),
+    [whEnabled, setWhEnabled] = useState(!!s.webhook?.enabled),
+    [whUrl, setWhUrl] = useState(s.webhook?.url || ""),
+    [whSecret, setWhSecret] = useState(s.webhook?.secret || ""),
+    [whFailOpen, setWhFailOpen] = useState(!!s.webhook?.failOpen);
+
+  const parsedCsv = parseCsvDirectory(csvDraft);
+  const dirty = auth
+    ? original !== draft ||
+      (s.denialMessage || "") !== denialMsg ||
+      directoryToCsv(s.directory || []) !== csvDraft ||
+      JSON.stringify(s.webhook || DEFAULT_WEBHOOK) !==
+        JSON.stringify({
+          enabled: whEnabled,
+          url: whUrl.trim(),
+          secret: whSecret,
+          timeoutMs: s.webhook?.timeoutMs || 3000,
+          failOpen: whFailOpen,
+        })
+    : original !== draft ||
+      JSON.stringify(s.portalFields || []) !== JSON.stringify(fieldsDraft);
+
+  const appendCondition = (snippet: string) => {
+    const lines = draft.split("\n");
+    const retIdx = lines.findIndex((l) => l.trim().startsWith("return "));
+    if (retIdx >= 0) {
+      lines[retIdx] = `${lines[retIdx].trimEnd()} and ${snippet}`;
+      D(lines.join("\n"));
+    } else {
+      D(`${draft.trimEnd()}\n    return user.enabled and user.within_quota and ${snippet}`);
+    }
+    E("");
+  };
+
+  const addPortalField = () => {
+    const kErr = fieldKeyError(newKey);
+    if (kErr) {
+      E(kErr);
+      return;
+    }
+    const cleanKey = newKey.trim();
+    if (fieldsDraft.some((f) => f.key.toLowerCase() === cleanKey.toLowerCase())) {
+      E(`Field "${cleanKey}" already exists.`);
+      return;
+    }
+    setFieldsDraft((prev) => [
+      ...prev,
+      {
+        id: newId(),
+        key: cleanKey,
+        label: newLabel.trim() || cleanKey,
+        placeholder: `Enter ${newLabel.trim() || cleanKey}`,
+        type: newType,
+        required: newReq,
+      },
+    ]);
+    setNewKey("");
+    setNewLabel("");
+    E("");
+  };
+
   const save = () => {
     try {
       if (!draft.trim()) throw Error("The editor cannot be empty.");
       if (draft.length > 24000)
         throw Error("Keep the template under 24,000 characters.");
-      if (auth) policyParts(draft);
-      else if (
-        !safeHtml(draft)
-          .replace(/<[^>]*>/g, "")
-          .trim()
-      )
-        throw Error("Add visible content using headings or paragraphs.");
-      set((old) =>
-        log(
-          { ...old, [auth ? "python" : "html"]: draft },
-          auth ? "Authentication policy saved" : "Portal template saved",
-          auth
-            ? "The local access policy has been updated."
-            : "Updated guest welcome content.",
-        ),
-      );
+      if (auth) {
+        policyParts(draft);
+        if (whEnabled && !/^https?:\/\/.+/.test(whUrl.trim())) {
+          throw Error("Webhook URL must start with http:// or https://");
+        }
+        set((old) =>
+          log(
+            {
+              ...old,
+              python: draft,
+              denialMessage: denialMsg.trim(),
+              directory: parsedCsv,
+              webhook: {
+                enabled: whEnabled,
+                url: whUrl.trim(),
+                secret: whSecret,
+                timeoutMs: old.webhook?.timeoutMs || 3000,
+                failOpen: whFailOpen,
+              },
+            },
+            "Validation & access policy saved",
+            `Updated login rules (${parsedCsv.length} directory records${whEnabled ? ", webhook enabled" : ""}).`,
+          ),
+        );
+      } else {
+        if (
+          !safeHtml(draft)
+            .replace(/<[^>]*>/g, "")
+            .trim()
+        )
+          throw Error("Add visible content using headings or paragraphs.");
+        set((old) =>
+          log(
+            { ...old, html: draft, portalFields: fieldsDraft },
+            "Portal template saved",
+            `Updated welcome HTML and ${fieldsDraft.length} custom form field${fieldsDraft.length === 1 ? "" : "s"}.`,
+          ),
+        );
+      }
       E("");
       notify("Changes saved to this workspace.");
     } catch (e: any) {
@@ -654,6 +831,24 @@ export function Editor({ auth = false }: { auth?: boolean }) {
                     <I name="wifi" color={t.purple} />
                   </View>
                   <PortalContent html={draft} />
+                  {fieldsDraft.map((f) => (
+                    <View
+                      key={f.id}
+                      style={{
+                        borderWidth: 1,
+                        borderColor: t.border,
+                        backgroundColor: t.panel,
+                        borderRadius: 7,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                      }}
+                    >
+                      <T size={11} color={t.faint}>
+                        {f.label}
+                        {f.required ? " *" : ""} ({f.key})
+                      </T>
+                    </View>
+                  ))}
                   <Button
                     label="Open sign-in preview"
                     kind="primary"
@@ -662,8 +857,8 @@ export function Editor({ auth = false }: { auth?: boolean }) {
                   />
                 </View>
                 <T size={10} color={t.faint}>
-                  Preview updates as you type. Save to publish to the local
-                  portal.
+                  Preview updates live. Save to publish welcome content and
+                  custom login fields.
                 </T>
               </>
             )}
@@ -675,7 +870,215 @@ export function Editor({ auth = false }: { auth?: boolean }) {
           <Notice error>{err}</Notice>
         </View>
       )}
-      <Panel style={{ padding: 20, marginTop: 17, gap: 8 }}>
+      {auth ? (
+        <>
+          <Panel style={{ padding: 20, marginTop: 17, gap: 12 }}>
+            <Row style={{ justifyContent: "space-between" }}>
+              <Row>
+                <I name="flash-outline" color={t.purple} />
+                <T size={14} weight="bold">
+                  Quick rule snippets &amp; custom denial message
+                </T>
+              </Row>
+            </Row>
+            <Row wrap gap={6}>
+              {[
+                ['Match directory', 'db.match("roll_no", user)'],
+                ['In DB list', 'form.roll_no in db.roll_no'],
+                ['Match user meta', 'form.roll_no == user.meta.roll_no'],
+                ['Regex pattern', 'form.roll_no matches "^[A-Z0-9-]{3,16}$"'],
+              ].map(([lbl, snip]) => (
+                <Button
+                  key={lbl}
+                  small
+                  icon="add"
+                  label={lbl}
+                  onPress={() => appendCondition(snip)}
+                />
+              ))}
+            </Row>
+            <Field
+              label="Custom denial message (optional)"
+              value={denialMsg}
+              onChange={setDenialMsg}
+              placeholder="e.g. Invalid Roll Number or unauthorized user."
+              hint="Shown on the captive portal whenever a custom or database check denies sign-in."
+            />
+          </Panel>
+          <Panel style={{ padding: 20, marginTop: 15, gap: 12 }}>
+            <Row wrap style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <Row style={{ flex: 1, minWidth: 180 }}>
+                <I name="server-outline" color={t.purple} />
+                <T size={14} weight="bold" style={{ flex: 1 }}>
+                  Local records directory (CSV database)
+                </T>
+              </Row>
+              <Badge
+                dot={false}
+                text={`${parsedCsv.length} record${parsedCsv.length === 1 ? "" : "s"}`}
+                fill={t.purpleBg}
+                color={t.purple}
+              />
+            </Row>
+            <Field
+              label="CSV rows (first line = column names)"
+              value={csvDraft}
+              onChange={setCsvDraft}
+              multi
+              mono
+              placeholder={"roll_no,username,department\nCS101,Sher,CSE"}
+              hint='Use `form.<col> in db.<col>` or `db.match("<col>", user)` to verify against this offline table.'
+            />
+          </Panel>
+          <Panel style={{ padding: 20, marginTop: 15, gap: 12 }}>
+            <Row style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <Row style={{ flex: 1, minWidth: 0 }}>
+                <I name="cloud-upload-outline" color={t.purple} />
+                <T size={14} weight="bold" style={{ flex: 1 }}>
+                  External HTTP webhook verification (optional)
+                </T>
+              </Row>
+              <Switch
+                accessibilityLabel="Enable external webhook"
+                value={whEnabled}
+                onValueChange={setWhEnabled}
+                trackColor={{ true: t.accent, false: t.border }}
+              />
+            </Row>
+            {whEnabled && (
+              <>
+                <Field
+                  label="Verification endpoint URL"
+                  value={whUrl}
+                  onChange={setWhUrl}
+                  mono
+                  placeholder="https://api.example.com/portal/verify"
+                  hint='Receives POST JSON {"username","ip","fields"} and expects {"allowed":true/false,"message":"..."}.'
+                />
+                <Field
+                  label="Shared secret header (X-PortalForge-Secret)"
+                  value={whSecret}
+                  onChange={setWhSecret}
+                  secure
+                  placeholder="Optional verification token"
+                />
+                <Row style={{ justifyContent: "space-between" }}>
+                  <View style={{ flex: 1 }}>
+                    <T size={13} weight="semi">
+                      Fail-open if server unreachable
+                    </T>
+                    <T size={11} color={t.muted}>
+                      Allow login if upstream internet cannot reach your webhook.
+                    </T>
+                  </View>
+                  <Switch
+                    accessibilityLabel="Fail open webhook"
+                    value={whFailOpen}
+                    onValueChange={setWhFailOpen}
+                    trackColor={{ true: t.accent, false: t.border }}
+                  />
+                </Row>
+              </>
+            )}
+          </Panel>
+        </>
+      ) : (
+        <Panel style={{ padding: 20, marginTop: 17, gap: 12 }}>
+          <Row style={{ justifyContent: "space-between" }}>
+            <Row>
+              <I name="list-outline" color={t.purple} />
+              <T size={14} weight="bold">
+                Custom captive portal fields
+              </T>
+            </Row>
+            <Badge
+              dot={false}
+              text={`${fieldsDraft.length} custom`}
+              fill={t.purpleBg}
+              color={t.purple}
+            />
+          </Row>
+          <T size={12} color={t.muted}>
+            Add extra inputs (such as roll_no or phone) rendered inside the
+            captive login form for validation rules.
+          </T>
+          {fieldsDraft.map((f) => (
+            <Row
+              key={f.id}
+              style={{
+                padding: 10,
+                borderRadius: 8,
+                backgroundColor: t.input,
+                borderWidth: 1,
+                borderColor: t.border,
+                justifyContent: "space-between",
+              }}
+            >
+              <View style={{ flex: 1 }}>
+                <T size={13} weight="semi">
+                  {f.label} {f.required ? "*" : ""}
+                </T>
+                <T size={11} color={t.muted} mono>
+                  form.{f.key} ({f.type})
+                </T>
+              </View>
+              <IconBtn
+                name="trash-outline"
+                label={`Remove ${f.label}`}
+                onPress={() =>
+                  setFieldsDraft((prev) => prev.filter((x) => x.id !== f.id))
+                }
+              />
+            </Row>
+          ))}
+          <Row wrap gap={8} style={{ alignItems: "flex-end" }}>
+            <View style={{ flex: 1, minWidth: 120 }}>
+              <Field
+                label="Field key"
+                value={newKey}
+                onChange={setNewKey}
+                mono
+                placeholder="roll_no"
+              />
+            </View>
+            <View style={{ flex: 1.2, minWidth: 140 }}>
+              <Field
+                label="Input label"
+                value={newLabel}
+                onChange={setNewLabel}
+                placeholder="Roll Number"
+              />
+            </View>
+          </Row>
+          <Row wrap gap={10} style={{ justifyContent: "space-between" }}>
+            <Segments
+              options={["Text", "Number"]}
+              value={newType === "number" ? "Number" : "Text"}
+              onChange={(v: string) =>
+                setNewType(v === "Number" ? "number" : "text")
+              }
+            />
+            <Row gap={6}>
+              <T size={12} color={t.muted}>
+                Required
+              </T>
+              <Switch
+                accessibilityLabel="Field required"
+                value={newReq}
+                onValueChange={setNewReq}
+                trackColor={{ true: t.accent, false: t.border }}
+              />
+            </Row>
+            <Button
+              small
+              icon="add-circle-outline"
+              label="Add field"
+              onPress={addPortalField}
+            />
+          </Row>
+        </Panel>
+      )}
+      <Panel style={{ padding: 20, marginTop: 15, gap: 8 }}>
         <Row>
           <I
             name={auth ? "terminal-outline" : "book-outline"}
@@ -687,8 +1090,8 @@ export function Editor({ auth = false }: { auth?: boolean }) {
         </Row>
         <T size={12} color={t.muted}>
           {auth
-            ? 'Use user.enabled, user.within_quota, session.active, True, or False. Filter a username with user.username == "guest" or != "guest", and compare user.bandwidth_mbps with <, <=, >, or >=. Combine checks with and. Password and quota checks always apply.'
-            : "Use headings, paragraphs, lists, and inline emphasis to design your welcome message. Scripts, remote resources, and custom form fields are removed. The secure username and password form is provided by PortalForge."}
+            ? 'Supports user.enabled, user.within_quota, user.username == "...", user.bandwidth_mbps, form.<field> ==/!=/~=/matches "...", form.<field> == user.meta.<key>, form.<field> in db.<col>, and db.match("<col>", user) joined with and.'
+            : "Use headings, paragraphs, lists, and inline emphasis to design your welcome message. Custom login inputs defined above are safely injected into the portal form alongside username and password."}
         </T>
       </Panel>
     </Shell>

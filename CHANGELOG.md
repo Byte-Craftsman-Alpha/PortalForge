@@ -2,6 +2,22 @@
 
 [← Back to README](README.md)
 
+## v1.0.2 — Quota Controls, Instant Native User Saves, Custom Validation Rules & Fluid UI
+
+### New Features
+- **Per-User Data Cap Controls (`Reset` & `+N MB`):**
+  - Added quick `+50 MB` and `Reset` usage actions directly on user cards in **Users**, plus `+10 MB`, `+50 MB`, `+100 MB`, `+500 MB`, `+1 GB`, custom `+N MB` top-ups, and **Reset usage (0 MB)** inside the Create/Edit User modal.
+  - Added native `PortalHotspotModule.resetUserUsage(username)` / `GuestServer.resetUserUsage(username)` so resetting an active user clears their native byte ledger and unlocks over-quota logins immediately without restarting the hotspot.
+- **Custom Captive Portal Fields & Validation Logic Editor:**
+  - Added **Custom captive portal fields** in **Portal** (`PortalField`: text/number, required/optional, e.g., `roll_no`) rendered safely inside the captive login form and recorded onto connected device sessions.
+  - Extended the **Authentication** policy DSL (`authorize.py` & `GuestServer`) and added per-user `user.meta` key/value attributes + optional per-user `customRule` expressions supporting `form.<field> ==/!=/~=/matches "..."`, `form.<field> == user.meta.<key>`, `form.<field> in db.<col>`, and `db.match("<col>", user)`, plus custom denial messages.
+  - Added an offline **Local records directory (CSV database)** and optional upstream **External HTTP webhook verification** (`POST` JSON `{ username, ip, fields }` with optional `X-PortalForge-Secret` header and fail-open toggle).
+
+### Performance, Fluidity & Bug Fixes
+- **Instant User Save (`<5 ms` PBKDF2-HMAC-SHA256):** Moved 60,000-iteration PBKDF2 hashing off the JavaScript UI thread to a native Kotlin background thread (`PortalHotspotModule.hashPassword`) and skipped redundant `allowClient()` firewall rewrites in `configure()`.
+- **Fluid 60/120fps Transitions:** Eliminated the 1-second root context ticker re-rendering the entire tree (isolated ticking to `<UptimeText>`), memoized overview cards and rows (`DeviceRow`, `Metrics`, `Hero`, `Charts`), replaced single-frame modal pops with Reanimated transitions + `AnimatedPressable` controls, and paused background polling when no hotspot session is active.
+- **Resilient Root Upstream NAT Self-Healing:** Updated `RootHelperMain` to fall back across all kernel routing tables for active non-AP default routes and auto-refresh `PF_NAT_POST` / `ip rule` when the upstream Wi-Fi or cellular interface connects or changes after hotspot startup.
+
 ## v1.0.1 — Multi-Device Quota Revocation & Device Recognition
 
 ### Bug Fixes

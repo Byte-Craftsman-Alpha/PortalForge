@@ -1,6 +1,13 @@
 import { requireOptionalNativeModule } from "expo-modules-core";
 import { PermissionsAndroid, Platform } from "react-native";
-import { HotspotEngine, Model, NativeInfo, policyParts, safeHtml } from "./model";
+import {
+  HotspotEngine,
+  Model,
+  NativeInfo,
+  parseCustomRuleParts,
+  policyParts,
+  safeHtml,
+} from "./model";
 
 export type Capabilities = {
   rootAvailable: boolean;
@@ -29,6 +36,10 @@ export const bridge = native
       revokeDevice: async (ip: string): Promise<void> =>
         native.revokeDevice(ip),
       kickDevice: async (ip: string): Promise<void> => native.kickDevice(ip),
+      resetUserUsage: async (username: string): Promise<void> =>
+        native.resetUserUsage(username),
+      hashPassword: async (password: string, salt: string): Promise<string> =>
+        native.hashPassword(password, salt),
     }
   : null;
 
@@ -45,6 +56,24 @@ export function config(
     band,
     html: safeHtml(s.html),
     rules: policyParts(s.python),
+    denialMessage: s.denialMessage?.trim() || "",
+    fields: (s.portalFields || []).map((f) => ({
+      key: f.key,
+      label: f.label,
+      placeholder: f.placeholder || "",
+      type: f.type === "number" ? "number" : "text",
+      required: !!f.required,
+    })),
+    directory: (s.directory || []).map((r) => r.values),
+    webhook: s.webhook?.enabled && s.webhook.url.trim()
+      ? {
+          enabled: true,
+          url: s.webhook.url.trim(),
+          secret: s.webhook.secret || "",
+          timeoutMs: s.webhook.timeoutMs || 3000,
+          failOpen: !!s.webhook.failOpen,
+        }
+      : { enabled: false },
     users: s.users
       .filter((v) => v.customPassword)
       .map((u) => ({
@@ -54,6 +83,14 @@ export function config(
         enabled: u.enabled,
         quota: u.quota,
         bandwidth: u.bandwidth,
+        meta: u.meta || {},
+        customRule: (() => {
+          try {
+            return parseCustomRuleParts(u.customRule);
+          } catch {
+            return [];
+          }
+        })(),
       })),
   });
 }

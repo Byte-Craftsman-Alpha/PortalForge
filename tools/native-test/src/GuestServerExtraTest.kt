@@ -382,8 +382,150 @@ fun main() {
           "Expected Client-Hints Android classification, got $chAndroidDev"
         }
         println("PASS device identification distinguishes Android vs Linux after probe + portal UA/Client-Hints")
+
+        // --- quota reset + top-up unblocks capped account mid-session ---
+        check(reqMulti("/login", "username=shareduser&password=$password", forward = "10.10.0.11") == 401)
+        multiServer.resetUserUsage("shareduser")
+        check(reqMulti("/login", "username=shareduser&password=$password", forward = "10.10.0.11") == 200) {
+          "resetUserUsage must immediately allow re-login"
+        }
+        println("PASS resetUserUsage clears ledger and unlocks account immediately")
       } finally {
         multiServer.stop()
+      }
+
+      // --- custom fields, per-user rules, directory DB lookup & HTTP webhook verification ---
+      val mockHook = ServerSocket(0)
+      val hookPort = mockHook.localPort
+      val hookThread = Thread {
+        while (!mockHook.isClosed) {
+          try {
+            val s = mockHook.accept()
+            Thread {
+              s.use { sock ->
+                val raw = ByteArrayOutputStream()
+                val ins = sock.getInputStream()
+                val buf = ByteArray(4096)
+                val n = ins.read(buf)
+                if (n > 0) raw.write(buf, 0, n)
+                val reqText = raw.toString()
+                val jsonBody = if (reqText.contains("\"ROLL-DENY\"")) {
+                  """{"allowed":false,"message":"Rejected by external DB"}"""
+                } else {
+                  """{"allowed":true}"""
+                }
+                val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${jsonBody.length}\r\nConnection: close\r\n\r\n$jsonBody"
+                sock.getOutputStream().write(resp.toByteArray())
+                sock.getOutputStream().flush()
+              }
+            }.start()
+          } catch (_: Exception) { break }
+        }
+      }.apply { isDaemon = true; start() }
+
+      val customUsers = JSONArray()
+        .put(
+          JSONObject()
+            .put("name", "alice")
+            .put("hash", hash)
+            .put("salt", salt)
+            .put("enabled", true)
+            .put("quota", 2.0)
+            .put("bandwidth", 10.0)
+            .put("meta", JSONObject().put("roll_no", "CS101"))
+            .put("customRule", JSONArray(listOf("form.roll_no == user.meta.roll_no"))),
+        )
+        .put(
+          JSONObject()
+            .put("name", "bob")
+            .put("hash", hash)
+            .put("salt", salt)
+            .put("enabled", true)
+            .put("quota", 2.0)
+            .put("bandwidth", 10.0)
+            .put("meta", JSONObject().put("roll_no", "ROLL-DENY")),
+        )
+      val customCfg = JSONObject()
+        .put("html", "<h1>College Wi-Fi</h1>")
+        .put(
+          "rules",
+          JSONArray(
+            listOf(
+              "user.enabled",
+              "user.within_quota",
+              """form.roll_no matches "^(CS[0-9]{3}|ROLL-DENY)$"""",
+              """db.match("roll_no", user)""",
+            ),
+          ),
+        )
+        .put("denialMessage", "Invalid college roll number")
+        .put(
+          "fields",
+          JSONArray().put(
+            JSONObject()
+              .put("key", "roll_no")
+              .put("label", "Roll Number")
+              .put("type", "text")
+              .put("required", true),
+          ),
+        )
+        .put(
+          "directory",
+          JSONArray()
+            .put(JSONObject().put("roll_no", "CS101").put("username", "alice"))
+            .put(JSONObject().put("roll_no", "ROLL-DENY").put("username", "bob")),
+        )
+        .put(
+          "webhook",
+          JSONObject()
+            .put("enabled", true)
+            .put("url", "http://127.0.0.1:$hookPort/verify")
+            .put("timeoutMs", 2500)
+            .put("failOpen", false),
+        )
+        .put("users", customUsers)
+
+      val customServer = GuestServer("127.0.0.1", customCfg, port = 18083)
+      customServer.start(3000, true)
+      try {
+        fun reqCustom(path: String, body: String? = null, ip: String = "10.40.0.5"): Pair<Int, String> {
+          val conn = URL("http://127.0.0.1:18083$path").openConnection() as HttpURLConnection
+          conn.setRequestProperty("X-Forwarded-For", ip)
+          if (body != null) {
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            conn.outputStream.use { it.write(body.toByteArray()) }
+          }
+          val status = conn.responseCode
+          val text = (if (status >= 400) conn.errorStream else conn.inputStream)
+            ?.bufferedReader()?.use { it.readText() } ?: ""
+          conn.disconnect()
+          return status to text
+        }
+
+        val (pCode, pHtml) = reqCustom("/")
+        check(pCode == 200 && pHtml.contains("""name="roll_no"""")) { "Portal must inject custom roll_no input" }
+        val (mCode, mBody) = reqCustom("/login", "username=alice&password=$password")
+        check(mCode == 401 && mBody.contains("Roll Number is required")) { "Missing required custom field must fail" }
+        val (wCode, wBody) = reqCustom("/login", "username=alice&password=$password&roll_no=CS999")
+        check(wCode == 401 && wBody.contains("Invalid college roll number")) { "Directory/meta mismatch must fail with custom message" }
+        val (hkCode, hkBody) = reqCustom("/login", "username=bob&password=$password&roll_no=ROLL-DENY")
+        check(hkCode == 401 && hkBody.contains("Rejected by external DB")) { "Webhook denial message must propagate" }
+        val (okCode, okBody) = reqCustom("/login", "username=alice&password=$password&roll_no=CS101")
+        check(okCode == 200 && okBody.contains("Access granted")) { "Valid roll_no + directory + webhook must succeed" }
+
+        val customSnap = customServer.snapshot()
+        val devFields = (0 until customSnap.length())
+          .map { customSnap.getJSONObject(it) }
+          .first { it.getString("ip") == "10.40.0.5" }
+          .getJSONObject("fields")
+        check(devFields.getString("roll_no") == "CS101") { "Submitted portal fields must be recorded on device" }
+        println("PASS custom portal fields, per-user rule, CSV directory match, and webhook verification")
+      } finally {
+        customServer.stop()
+        mockHook.close()
+        hookThread.interrupt()
       }
     } finally {
       proxy.stop()

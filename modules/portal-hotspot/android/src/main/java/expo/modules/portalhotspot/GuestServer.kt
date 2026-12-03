@@ -40,12 +40,17 @@ class GuestServer(
   @Volatile var portalHostProvider: (() -> String)? = null
   @Volatile var proxyPort: Int = 0
   @Volatile var engineMode: String = "gateway"
+  @Volatile var webhookVerifier: ((username: String, ip: String, fields: Map<String, String>) -> WebhookDecision)? = null
 
   private val lock = Any()
 
   private var html: String = DEFAULT_HTML
   private var rules: List<Rule> = parseRules(DEFAULT_RULES)
   private var users: Map<String, Account> = emptyMap()
+  private var fields: List<PortalField> = emptyList()
+  private var directory: List<Map<String, String>> = emptyList()
+  private var denialMessage: String = ""
+  private var webhook: WebhookSettings = WebhookSettings()
 
   /** username -> total bytes served/forwarded (survives reauthentication) */
   private val usage = LinkedHashMap<String, Long>()
@@ -93,6 +98,13 @@ class GuestServer(
       }
     }
     revoked.distinctBy { it.first }.forEach { (ip, reason) -> listener?.onClientRevoked(ip, reason) }
+  }
+
+  /** Reset accumulated transfer ledger for a user so they can reconnect immediately. */
+  fun resetUserUsage(username: String) {
+    synchronized(lock) {
+      usage[username] = 0L
+    }
   }
 
   /** Devices seen on the portal/network recently, newest activity first. */
@@ -449,8 +461,16 @@ class GuestServer(
     val result: LoginResult = synchronized(lock) {
       val device = deviceLocked(ip, sig)
       device.lastSeen = System.currentTimeMillis()
+      val submittedFields = LinkedHashMap<String, String>()
+      fields.forEach { f ->
+        submittedFields[f.key] = (params[f.key] ?: "").trim()
+      }
       val account = users[username]
-      val failure = when {
+      val missingField = if (account != null) {
+        fields.firstOrNull { it.required && submittedFields[it.key].isNullOrEmpty() }
+      } else null
+
+      val localFailure = when {
         account == null -> {
           pbkdf2(password, DUMMY_SALT)
           MSG_CREDENTIALS
@@ -458,27 +478,53 @@ class GuestServer(
         !constantTimeEquals(pbkdf2(password, account.salt), account.hash) -> MSG_CREDENTIALS
         !account.enabled -> MSG_PAUSED
         quotaExceededLocked(account, username) -> MSG_QUOTA
-        !policyAllowsLocked(account) -> MSG_POLICY
+        missingField != null -> "${missingField.label} is required."
+        !policyAllowsLocked(account, submittedFields) ->
+          denialMessage.ifBlank { MSG_POLICY }
         else -> null
       }
-      if (failure == null) {
+      if (localFailure != null) {
+        LoginResult(Plan(pageLocked(renderGate(localFailure)), Response.Status.UNAUTHORIZED, null), null)
+      } else {
+        LoginResult(Plan(Plan.PENDING_BODY, Response.Status.OK, username), null)
+      }
+    }
+
+    if (result.plan.status != Response.Status.OK) {
+      return finalize(result.plan, ip, session, null)
+    }
+
+    val whDecision = verifyWebhookIfEnabled(username, ip, params)
+    if (!whDecision.allowed) {
+      val msg = whDecision.message.ifBlank { denialMessage.ifBlank { MSG_POLICY } }
+      return finalize(Plan(pageLocked(renderGate(msg)), Response.Status.UNAUTHORIZED, null), ip, session, null)
+    }
+
+    val grantedResult: LoginResult = synchronized(lock) {
+      val device = deviceLocked(ip, sig)
+      val account = users[username]
+      if (account == null || !account.enabled || quotaExceededLocked(account, username)) {
+        LoginResult(Plan(pageLocked(renderGate(MSG_QUOTA)), Response.Status.UNAUTHORIZED, null), null)
+      } else {
         val token = newToken()
         sessions[token] = username
         sessionIps[token] = ip
         authorizedIps[ip] = username
         device.user = username
+        fields.forEach { f ->
+          val valStr = (params[f.key] ?: "").trim()
+          if (valStr.isNotEmpty()) device.submittedFields[f.key] = valStr
+        }
         LoginResult(
-          Plan(pageLocked(renderGranted(username, account!!, portalHost(session))), Response.Status.OK, username),
+          Plan(pageLocked(renderGranted(username, account, portalHost(session))), Response.Status.OK, username),
           token,
         )
-      } else {
-        LoginResult(Plan(pageLocked(renderGate(failure)), Response.Status.UNAUTHORIZED, null), null)
       }
     }
-    if (result.cookie != null) {
+    if (grantedResult.cookie != null) {
       listener?.onClientAuthenticated(ip, username)
     }
-    return finalize(result.plan, ip, session, result.cookie)
+    return finalize(grantedResult.plan, ip, session, grantedResult.cookie)
   }
 
   private fun handleLogout(session: IHTTPSession, ip: String): Response {
@@ -566,6 +612,12 @@ class GuestServer(
     append("<input type=\"hidden\" name=\"client_touch\" value=\"\">")
     append("<input type=\"text\" name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>")
     append("<input type=\"password\" name=\"password\" placeholder=\"Password\" autocomplete=\"current-password\" required>")
+    for (f in fields) {
+      val htmlType = if (f.type == "number") "text\" inputmode=\"decimal" else "text"
+      val ph = escape(f.placeholder.ifBlank { f.label })
+      val req = if (f.required) " required" else ""
+      append("<input type=\"$htmlType\" name=\"${escape(f.key)}\" placeholder=\"$ph\"$req>")
+    }
     append("<button type=\"submit\">Sign in</button>")
     append("</form>")
   }
@@ -595,7 +647,11 @@ class GuestServer(
 
   // ----------------------------------------------------------- finalization
 
-  private data class Plan(val body: String, val status: Response.Status, val user: String?)
+  private data class Plan(val body: String, val status: Response.Status, val user: String?) {
+    companion object {
+      const val PENDING_BODY = ""
+    }
+  }
   private data class LoginResult(val plan: Plan, val cookie: String?)
 
   private fun finalize(plan: Plan, ip: String, session: IHTTPSession, cookie: String? = null): Response {
@@ -645,14 +701,77 @@ class GuestServer(
 
   private fun applyConfig(config: JSONObject) {
     html = config.optString("html", DEFAULT_HTML).ifBlank { DEFAULT_HTML }
+    denialMessage = config.optString("denialMessage", "").trim()
     val rawRules = config.optJSONArray("rules") ?: JSONArray(DEFAULT_RULES.toList())
     val parts = (0 until rawRules.length()).map { rawRules.getString(it) }
     rules = parseRules(parts)
+
+    val rawFields = config.optJSONArray("fields") ?: JSONArray()
+    val parsedFields = ArrayList<PortalField>()
+    for (i in 0 until rawFields.length()) {
+      val f = rawFields.optJSONObject(i) ?: continue
+      val key = f.optString("key", "").trim()
+      if (!VALID_IDENT.matches(key)) continue
+      parsedFields.add(
+        PortalField(
+          key = key,
+          label = f.optString("label", key).ifBlank { key },
+          placeholder = f.optString("placeholder", ""),
+          type = if (f.optString("type") == "number") "number" else "text",
+          required = f.optBoolean("required", false),
+        ),
+      )
+    }
+    fields = parsedFields
+
+    val rawDir = config.optJSONArray("directory") ?: JSONArray()
+    val parsedDir = ArrayList<Map<String, String>>()
+    for (i in 0 until rawDir.length()) {
+      val row = rawDir.optJSONObject(i) ?: continue
+      val rowMap = LinkedHashMap<String, String>()
+      val keys = row.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        rowMap[k.lowercase(Locale.ROOT)] = row.optString(k, "").trim()
+      }
+      if (rowMap.isNotEmpty()) parsedDir.add(rowMap)
+    }
+    directory = parsedDir
+
+    val wh = config.optJSONObject("webhook")
+    webhook = if (wh != null && wh.optBoolean("enabled", false) && wh.optString("url", "").isNotBlank()) {
+      WebhookSettings(
+        enabled = true,
+        url = wh.optString("url", "").trim(),
+        secret = wh.optString("secret", ""),
+        timeoutMs = wh.optInt("timeoutMs", 3000).coerceIn(500, 15000),
+        failOpen = wh.optBoolean("failOpen", false),
+      )
+    } else {
+      WebhookSettings()
+    }
+
     val rawUsers = config.optJSONArray("users") ?: JSONArray()
     val map = LinkedHashMap<String, Account>()
     for (i in 0 until rawUsers.length()) {
       val u = rawUsers.getJSONObject(i)
       val name = u.getString("name")
+      val metaObj = u.optJSONObject("meta")
+      val metaMap = LinkedHashMap<String, String>()
+      if (metaObj != null) {
+        val mKeys = metaObj.keys()
+        while (mKeys.hasNext()) {
+          val k = mKeys.next()
+          metaMap[k] = metaObj.optString(k, "").trim()
+        }
+      }
+      val rawCustom = u.optJSONArray("customRule")
+      val customList = if (rawCustom != null) {
+        val cParts = (0 until rawCustom.length()).map { rawCustom.optString(it, "") }.filter { it.isNotBlank() }
+        if (cParts.isEmpty()) emptyList() else runCatching { parseRules(cParts) }.getOrDefault(emptyList())
+      } else {
+        emptyList()
+      }
       map[name] = Account(
         name = name,
         hash = u.getString("hash").lowercase(Locale.ROOT),
@@ -660,6 +779,8 @@ class GuestServer(
         enabled = u.optBoolean("enabled", true),
         quotaGB = u.optDouble("quota", Double.MAX_VALUE),
         bandwidthMbps = u.optDouble("bandwidth", DEFAULT_BANDWIDTH_MBPS),
+        meta = metaMap,
+        customRules = customList,
       )
     }
     users = map
@@ -670,7 +791,12 @@ class GuestServer(
 
   // --------------------------------------------------------------- policy
 
-  private fun policyAllowsLocked(account: Account): Boolean = rules.all { rule ->
+  private fun evaluateRulesLocked(
+    ruleList: List<Rule>,
+    account: Account,
+    formValues: Map<String, String>,
+    allowStaticOnly: Boolean,
+  ): Boolean = ruleList.all { rule ->
     when (rule) {
       Rule.True -> true
       Rule.False -> false
@@ -685,6 +811,101 @@ class GuestServer(
         ">" -> account.bandwidthMbps > rule.value
         else -> account.bandwidthMbps >= rule.value
       }
+      is Rule.FormCmp -> if (allowStaticOnly) true else {
+        val submitted = (formValues[rule.field] ?: "").trim()
+        when (rule.op) {
+          "==" -> submitted == rule.literal
+          "!=" -> submitted != rule.literal
+          else -> submitted.equals(rule.literal, ignoreCase = true)
+        }
+      }
+      is Rule.FormRegex -> if (allowStaticOnly) true else {
+        val submitted = (formValues[rule.field] ?: "").trim()
+        rule.regex.containsMatchIn(submitted)
+      }
+      is Rule.FormMetaCmp -> if (allowStaticOnly) true else {
+        val submitted = (formValues[rule.field] ?: "").trim()
+        val expected = (account.meta[rule.metaKey] ?: "").trim()
+        expected.isNotEmpty() && when (rule.op) {
+          "==" -> submitted == expected
+          "!=" -> submitted != expected
+          else -> submitted.equals(expected, ignoreCase = true)
+        }
+      }
+      is Rule.FormInDb -> if (allowStaticOnly) true else {
+        val submitted = (formValues[rule.field] ?: "").trim()
+        val col = rule.column.lowercase(Locale.ROOT)
+        val hit = submitted.isNotEmpty() && directory.any { (it[col] ?: "").trim() == submitted }
+        if (rule.negated) !hit else hit
+      }
+      is Rule.DbMatch -> if (allowStaticOnly) true else {
+        val col = rule.column.lowercase(Locale.ROOT)
+        val submitted = (formValues[rule.column] ?: formValues[col] ?: "").trim()
+        submitted.isNotEmpty() && directory.any { row ->
+          if ((row[col] ?: "").trim() != submitted) false
+          else if (!rule.bindUsername) true
+          else {
+            val rowUser = (row["username"] ?: row["user"] ?: "").trim()
+            rowUser.isEmpty() || rowUser == account.name
+          }
+        }
+      }
+    }
+  }
+
+  private fun policyAllowsLocked(account: Account, formValues: Map<String, String>? = null): Boolean {
+    val staticOnly = formValues == null
+    val vals = formValues ?: emptyMap()
+    if (!evaluateRulesLocked(rules, account, vals, staticOnly)) return false
+    if (account.customRules.isNotEmpty() && !evaluateRulesLocked(account.customRules, account, vals, staticOnly)) {
+      return false
+    }
+    return true
+  }
+
+  private fun verifyWebhookIfEnabled(username: String, ip: String, params: Map<String, String>): WebhookDecision {
+    val cfg: WebhookSettings
+    val formPayload = JSONObject()
+    val formMap = LinkedHashMap<String, String>()
+    synchronized(lock) {
+      cfg = webhook
+      if (!cfg.enabled || cfg.url.isBlank()) return WebhookDecision(true, "")
+      fields.forEach { f ->
+        val v = (params[f.key] ?: "").trim()
+        formPayload.put(f.key, v)
+        formMap[f.key] = v
+      }
+    }
+    webhookVerifier?.let { verifier ->
+      return try {
+        verifier(username, ip, formMap)
+      } catch (_: Throwable) {
+        if (cfg.failOpen) WebhookDecision(true, "") else WebhookDecision(false, "External verification failed.")
+      }
+    }
+    return try {
+      val conn = java.net.URL(cfg.url).openConnection() as java.net.HttpURLConnection
+      conn.requestMethod = "POST"
+      conn.connectTimeout = cfg.timeoutMs
+      conn.readTimeout = cfg.timeoutMs
+      conn.doOutput = true
+      conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+      if (cfg.secret.isNotBlank()) conn.setRequestProperty("X-PortalForge-Secret", cfg.secret)
+      val payload = JSONObject()
+        .put("username", username)
+        .put("ip", ip)
+        .put("fields", formPayload)
+        .toString()
+      conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+      val code = conn.responseCode
+      val respText = (if (code >= 400) conn.errorStream else conn.inputStream)?.bufferedReader()?.use { it.readText() } ?: ""
+      conn.disconnect()
+      val json = runCatching { JSONObject(respText) }.getOrNull()
+      val allowed = if (json != null && json.has("allowed")) json.optBoolean("allowed", false) else code in 200..299
+      val msg = json?.optString("message", "") ?: ""
+      WebhookDecision(allowed, msg)
+    } catch (_: Throwable) {
+      if (cfg.failOpen) WebhookDecision(true, "") else WebhookDecision(false, "Verification server unreachable.")
     }
   }
 
@@ -875,15 +1096,43 @@ class GuestServer(
           val value = part.substringAfterLast(' ').toDouble()
           Rule.BandwidthCmp(op, value)
         }
+        FORM_META_CMP.matches(part) -> {
+          val m = FORM_META_CMP.matchEntire(part)!!.groupValues
+          Rule.FormMetaCmp(m[1], m[2], m[3])
+        }
+        FORM_LIT_CMP.matches(part) -> {
+          val m = FORM_LIT_CMP.matchEntire(part)!!.groupValues
+          Rule.FormCmp(m[1], m[2], m[3].trim('"', '\''))
+        }
+        FORM_MATCHES.matches(part) -> {
+          val m = FORM_MATCHES.matchEntire(part)!!.groupValues
+          Rule.FormRegex(m[1], Regex(m[2].trim('"', '\'')))
+        }
+        FORM_IN_DB.matches(part) -> {
+          val m = FORM_IN_DB.matchEntire(part)!!.groupValues
+          Rule.FormInDb(m[1], negated = m[2].isNotBlank(), column = m[3])
+        }
+        DB_MATCH.matches(part) -> {
+          val m = DB_MATCH.matchEntire(part)!!.groupValues
+          Rule.DbMatch(column = m[1], bindUsername = m[2].isNotBlank())
+        }
         else -> throw IllegalArgumentException(
-          "Use documented user conditions, username comparisons, or bandwidth comparisons joined with and.",
+          "Use documented user, form.<field>, user.meta.<key>, or db.* conditions joined with and.",
         )
       }
     }
 
+    private const val IDENT = "[a-zA-Z][a-zA-Z0-9_]{1,31}"
+    private const val QUOTED = """(?:"[^"]{0,128}"|'[^']{0,128}')"""
+    private val VALID_IDENT = Regex("^$IDENT$")
     private val USERNAME_EQ = Regex("""^user\.username == ["'][a-zA-Z0-9_.\-]{2,32}["']$""")
     private val USERNAME_NE = Regex("""^user\.username != ["'][a-zA-Z0-9_.\-]{2,32}["']$""")
     private val BANDWIDTH = Regex("""^user\.bandwidth_mbps (<=|>=|<|>) \d+(\.\d+)?$""")
+    private val FORM_META_CMP = Regex("""^form\.($IDENT) (==|!=|~=) user\.meta\.($IDENT)$""")
+    private val FORM_LIT_CMP = Regex("""^form\.($IDENT) (==|!=|~=) ($QUOTED)$""")
+    private val FORM_MATCHES = Regex("""^form\.($IDENT) matches ($QUOTED)$""")
+    private val FORM_IN_DB = Regex("""^form\.($IDENT) (not )?in db\.($IDENT)$""")
+    private val DB_MATCH = Regex("""^db\.match\(["']($IDENT)["'](,\s*user)?\)$""")
 
     data class ClientSignal(
       val ua: String = "",
@@ -1072,7 +1321,30 @@ class GuestServer(
     data class UsernameEq(val value: String) : Rule()
     data class UsernameNe(val value: String) : Rule()
     data class BandwidthCmp(val op: String, val value: Double) : Rule()
+    data class FormCmp(val field: String, val op: String, val literal: String) : Rule()
+    data class FormRegex(val field: String, val regex: Regex) : Rule()
+    data class FormMetaCmp(val field: String, val op: String, val metaKey: String) : Rule()
+    data class FormInDb(val field: String, val negated: Boolean, val column: String) : Rule()
+    data class DbMatch(val column: String, val bindUsername: Boolean) : Rule()
   }
+
+  data class PortalField(
+    val key: String,
+    val label: String,
+    val placeholder: String = "",
+    val type: String = "text",
+    val required: Boolean = false,
+  )
+
+  data class WebhookSettings(
+    val enabled: Boolean = false,
+    val url: String = "",
+    val secret: String = "",
+    val timeoutMs: Int = 3000,
+    val failOpen: Boolean = false,
+  )
+
+  data class WebhookDecision(val allowed: Boolean, val message: String = "")
 
   data class Account(
     val name: String,
@@ -1081,6 +1353,8 @@ class GuestServer(
     val enabled: Boolean,
     val quotaGB: Double,
     val bandwidthMbps: Double,
+    val meta: Map<String, String> = emptyMap(),
+    val customRules: List<Rule> = emptyList(),
   )
 
   class Device(
@@ -1102,6 +1376,7 @@ class GuestServer(
     var upBytesWindow: Long = 0
     var totalBytes: Long = 0
     val history: MutableList<Double> = mutableListOf()
+    val submittedFields: MutableMap<String, String> = LinkedHashMap()
 
     fun toJson(): JSONObject = JSONObject()
       .put("id", id)
@@ -1114,6 +1389,7 @@ class GuestServer(
       .put("up", Math.round(up * 10.0) / 10.0)
       .put("used", totalBytes)
       .put("history", JSONArray(history))
+      .put("fields", JSONObject(submittedFields as Map<*, *>))
       .put("connected", connected)
   }
 }

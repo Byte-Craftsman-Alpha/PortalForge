@@ -14,6 +14,11 @@ import {
   duration,
   bytes,
   wifiQrString,
+  addQuotaMB,
+  parseCsvDirectory,
+  directoryToCsv,
+  parseCustomRuleParts,
+  fieldKeyError,
 } from "../lib/model.ts";
 
 function withUser() {
@@ -179,4 +184,49 @@ test("audit events are ordered and bounded", () => {
 test("workspace survives a JSON storage round trip", () => {
   const s = withUser();
   assert.deepEqual(JSON.parse(JSON.stringify(s)), s);
+});
+
+test("quota top-up math and CSV directory helpers work accurately", () => {
+  const raised = addQuotaMB(0.01, 50); // 10.24 MB + 50 MB = 60.24 MB
+  assert.ok(Math.abs(raised - (0.01 + 50 / 1024)) < 1e-5);
+  const rows = parseCsvDirectory("roll_no,username,department\nCS101,guest,CSE\nCS102,other,ECE");
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].values.roll_no, "CS101");
+  assert.equal(rows[0].values.username, "guest");
+  assert.ok(directoryToCsv(rows).includes("CS101,guest,CSE"));
+  assert.ok(fieldKeyError("username"));
+  assert.equal(fieldKeyError("roll_no"), "");
+});
+
+test("custom portal fields, per-user rules, and local directory validation enforce access", () => {
+  const s = withUser();
+  s.portalFields = [
+    {
+      id: "f1",
+      key: "roll_no",
+      label: "Roll Number",
+      placeholder: "CS101",
+      type: "text",
+      required: true,
+    },
+  ];
+  s.directory = parseCsvDirectory("roll_no,username\nCS101,guest\nCS202,vip");
+  s.users[0].meta = { roll_no: "CS101" };
+  s.users[0].customRule = 'form.roll_no == user.meta.roll_no';
+  s.python =
+    'def authorize(user, session):\n    return user.enabled and user.within_quota and form.roll_no matches "^CS[0-9]{3}$" and db.match("roll_no", user)';
+  s.denialMessage = "Roll number mismatch";
+
+  assert.throws(() => canLogin(s, "guest", "portal1234", {}), /Roll Number is required/);
+  assert.throws(
+    () => canLogin(s, "guest", "portal1234", { roll_no: "CS202" }),
+    /Roll number mismatch/,
+  );
+  assert.throws(
+    () => canLogin(s, "guest", "portal1234", { roll_no: "BAD" }),
+    /Roll number mismatch/,
+  );
+  const authed = canLogin(s, "guest", "portal1234", { roll_no: "CS101" });
+  assert.equal(authed.name, "guest");
+  assert.throws(() => parseCustomRuleParts("import os"));
 });

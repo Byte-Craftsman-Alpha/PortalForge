@@ -10,6 +10,7 @@ import {
   ActivityIndicator,
   Keyboard,
 } from "react-native";
+import Reanimated, { FadeIn, FadeInDown } from "react-native-reanimated";
 import {
   T,
   I,
@@ -25,6 +26,7 @@ import {
   IconBtn,
   Label,
   Brand,
+  UptimeText,
 } from "./ui";
 import { useApp, Page, pageIcons, pageNames } from "../lib/context";
 import {
@@ -39,6 +41,9 @@ import {
   bytes,
   duration,
   wifiQrString,
+  usage,
+  addQuotaMB,
+  parseCustomRuleParts,
 } from "../lib/model";
 import { getRandomBytesAsync } from "expo-crypto";
 import { bridge, Capabilities, startAndroid } from "../lib/bridge";
@@ -53,7 +58,8 @@ export function Dialogs() {
   return (
     <Modal
       transparent
-      animationType="fade"
+      animationType="none"
+      statusBarTranslucent
       visible
       onRequestClose={() => show(null)}
     >
@@ -64,15 +70,27 @@ export function Dialogs() {
           alignItems: "center",
           justifyContent: "center",
           padding: 16,
-          backgroundColor: "rgba(4,5,10,.76)",
         }}
       >
-        <Pressable
-          accessibilityLabel="Dismiss dialog"
-          onPress={() => show(null)}
-          style={{ position: "absolute", top: 0, left: 0, bottom: 0, right: 0 }}
-        />
-        <View
+        <Reanimated.View
+          entering={FadeIn.duration(130)}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            bottom: 0,
+            right: 0,
+            backgroundColor: "rgba(4,5,10,.76)",
+          }}
+        >
+          <Pressable
+            accessibilityLabel="Dismiss dialog"
+            onPress={() => show(null)}
+            style={{ flex: 1 }}
+          />
+        </Reanimated.View>
+        <Reanimated.View
+          entering={FadeInDown.springify().damping(22).stiffness(280)}
           accessibilityViewIsModal
           style={{
             width: "100%",
@@ -90,13 +108,13 @@ export function Dialogs() {
           }}
         >
           <DialogContent key={modal.type + (modal.id || "")} />
-        </View>
+        </Reanimated.View>
       </KeyboardAvoidingView>
     </Modal>
   );
 }
 function DialogContent() {
-  const { modal, show, s, set, go, notify, now } = useApp(),
+  const { modal, show, s, set, go, notify } = useApp(),
     t = useT();
   const type = modal!.type,
     id = modal!.id;
@@ -117,6 +135,12 @@ function DialogContent() {
     [display, D] = useState(u?.display || ""),
     [bw, B] = useState(String(u?.bandwidth || 10)),
     [quota, Q] = useState(String(u?.quota || 2)),
+    [addMB, setAddMB] = useState("50"),
+    [metaRows, setMetaRows] = useState<Array<{ k: string; v: string }>>(() =>
+      u?.meta ? Object.entries(u.meta).map(([k, v]) => ({ k, v })) : [],
+    ),
+    [customRule, setCustomRule] = useState(u?.customRule || ""),
+    [testFields, setTestFields] = useState<Record<string, string>>({}),
     [enabled, En] = useState(u?.enabled ?? true),
     [engine, Eng] = useState<HotspotEngine>(s.mode),
     [caps, Caps] = useState<Capabilities | null>(null),
@@ -212,21 +236,41 @@ function DialogContent() {
       )
     )
       throw Error("That username is already in use.");
+    parseCustomRuleParts(customRule);
+    const metaObj: Record<string, string> = {};
+    for (const row of metaRows) {
+      const k = row.k.trim();
+      const v = row.v.trim();
+      if (!k && !v) continue;
+      if (!/^[a-zA-Z][a-zA-Z0-9_]{1,31}$/.test(k)) {
+        throw Error(
+          `Attribute key "${k}" must start with a letter and use 2–32 letters, numbers, or underscores.`,
+        );
+      }
+      metaObj[k] = v;
+    }
     const salt = pwd
       ? Array.from(await getRandomBytesAsync(16))
           .map((a) => a.toString(16).padStart(2, "0"))
           .join("")
       : u!.salt;
+    const hash = pwd
+      ? bridge
+        ? await bridge.hashPassword(pwd, salt)
+        : hashPassword(pwd, salt)
+      : u!.hash;
     const account = {
       id: u?.id || newId(),
       name: n,
       display: display.trim() || n,
       salt,
-      hash: pwd ? hashPassword(pwd, salt) : u!.hash,
+      hash,
       bandwidth: Number(bw),
       quota: Number(quota),
       enabled,
       customPassword: !!pwd || !!u?.customPassword,
+      meta: metaObj,
+      customRule: customRule.trim(),
     };
     set((a) =>
       log(
@@ -248,9 +292,26 @@ function DialogContent() {
     notify(u ? "User changes saved." : "User created.");
     close();
   }
+  async function resetUsage() {
+    if (!u) return;
+    if (s.active && bridge) {
+      await bridge.resetUserUsage(u.name);
+    }
+    set((a) =>
+      log(
+        {
+          ...a,
+          usageMB: { ...(a.usageMB || {}), [u.id]: 0 },
+        },
+        "Data usage reset",
+        `${u.name} usage counter reset to 0 MB (cap ${u.quota} GB).`,
+      ),
+    );
+    notify(`Usage reset to 0 MB for ${u.name}.`);
+  }
   async function login() {
     if (!pwd) throw Error("Enter your password to continue.");
-    const a = canLogin(s, name, pwd);
+    const a = canLogin(s, name, pwd, testFields);
     set((v) =>
       log(
         v,
@@ -375,7 +436,6 @@ function DialogContent() {
                   ? "Open Captive Gateway (Root)"
                   : "Local Hotspot + Proxy (No Root)",
               ],
-              ["Uptime", s.active ? duration(now - s.since) : "Stopped"],
               ["Wi-Fi band", s.band],
               [
                 "Security",
@@ -428,6 +488,12 @@ function DialogContent() {
                 </T>
               </Row>
             ))}
+            <Row style={{ justifyContent: "space-between" }}>
+              <T size={12} color={t.muted}>
+                Uptime
+              </T>
+              <UptimeText since={s.since} active={s.active} size={12} />
+            </Row>
             {s.active && s.nativeInfo?.ssid && (
               <View style={{ gap: 8, alignItems: "center", paddingTop: 4 }}>
                 <Label>SCAN TO JOIN WI-FI</Label>
@@ -504,9 +570,135 @@ function DialogContent() {
                   value={quota}
                   onChange={Q}
                   numeric
+                  hint={`${Math.round((Number(quota) || 0) * 1024 * 10) / 10} MB`}
                 />
               </View>
             </Row>
+            <Panel style={{ padding: 13, gap: 10, backgroundColor: t.input }}>
+              <Row style={{ justifyContent: "space-between" }}>
+                <Label>QUOTA TOP-UP &amp; RESET</Label>
+                {u && (
+                  <T size={11} color={t.muted}>
+                    Used: {bytes(usage(s, u.name))}
+                  </T>
+                )}
+              </Row>
+              <Row wrap gap={6}>
+                {[10, 50, 100, 500, 1024].map((mb) => (
+                  <Button
+                    key={mb}
+                    small
+                    label={mb >= 1024 ? "+1 GB" : `+${mb} MB`}
+                    onPress={() => {
+                      Q(String(addQuotaMB(Number(quota) || 0, mb)));
+                    }}
+                  />
+                ))}
+              </Row>
+              <Row gap={8} style={{ alignItems: "flex-end" }}>
+                <View style={{ flex: 1 }}>
+                  <Field
+                    label="Custom increase (MB)"
+                    value={addMB}
+                    onChange={setAddMB}
+                    numeric
+                    placeholder="e.g. 25"
+                  />
+                </View>
+                <Button
+                  small
+                  icon="add-circle-outline"
+                  label="Add MB"
+                  onPress={() => {
+                    const nMb = Number(addMB);
+                    if (!Number.isFinite(nMb) || nMb <= 0) {
+                      E("Enter a positive MB amount to add.");
+                      return;
+                    }
+                    E("");
+                    Q(String(addQuotaMB(Number(quota) || 0, nMb)));
+                  }}
+                />
+                {u && (
+                  <Button
+                    small
+                    icon="refresh-outline"
+                    label="Reset usage"
+                    disabled={busy}
+                    onPress={() => act(resetUsage)}
+                  />
+                )}
+              </Row>
+            </Panel>
+            <Panel style={{ padding: 13, gap: 10, backgroundColor: t.input }}>
+              <Row wrap style={{ justifyContent: "space-between", alignItems: "center" }}>
+                <View style={{ flex: 1, minWidth: 130 }}>
+                  <Label>USER ATTRIBUTES (USER.META)</Label>
+                </View>
+                <Button
+                  small
+                  icon="add"
+                  label="Add attribute"
+                  onPress={() =>
+                    setMetaRows((prev) => [...prev, { k: "", v: "" }])
+                  }
+                />
+              </Row>
+              {metaRows.length === 0 ? (
+                <T size={11} color={t.faint}>
+                  Optional fields such as roll_no or dept used by validation
+                  rules (e.g. form.roll_no == user.meta.roll_no).
+                </T>
+              ) : (
+                metaRows.map((row, idx) => (
+                  <Row key={idx} gap={6} style={{ alignItems: "center" }}>
+                    <View style={{ flex: 1 }}>
+                      <Field
+                        label={idx === 0 ? "Key" : ""}
+                        value={row.k}
+                        placeholder="roll_no"
+                        onChange={(val: string) =>
+                          setMetaRows((prev) =>
+                            prev.map((r, i) =>
+                              i === idx ? { ...r, k: val } : r,
+                            ),
+                          )
+                        }
+                      />
+                    </View>
+                    <View style={{ flex: 1.2 }}>
+                      <Field
+                        label={idx === 0 ? "Value" : ""}
+                        value={row.v}
+                        placeholder="CS101"
+                        onChange={(val: string) =>
+                          setMetaRows((prev) =>
+                            prev.map((r, i) =>
+                              i === idx ? { ...r, v: val } : r,
+                            ),
+                          )
+                        }
+                      />
+                    </View>
+                    <IconBtn
+                      name="trash-outline"
+                      label="Remove attribute"
+                      onPress={() =>
+                        setMetaRows((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                    />
+                  </Row>
+                ))
+              )}
+              <Field
+                label="Custom user rule (optional)"
+                value={customRule}
+                onChange={setCustomRule}
+                mono
+                placeholder='e.g. form.roll_no == user.meta.roll_no'
+                hint="Evaluated alongside global validation rules when this user signs in."
+              />
+            </Panel>
             <Row style={{ justifyContent: "space-between" }}>
               <View>
                 <T size={13} weight="semi">
@@ -632,6 +824,10 @@ function DialogContent() {
                   ? `${s.users.find((x) => x.name === d.user)?.bandwidth || 0} Mbps`
                   : "Captive only",
               ],
+              ...Object.entries(d.fields || {}).map(([fk, fv]) => [
+                `Field: ${fk}`,
+                fv,
+              ]),
             ].map(([a, b]) => (
               <Row key={a} style={{ justifyContent: "space-between" }}>
                 <T size={12} color={t.muted}>
@@ -725,6 +921,18 @@ function DialogContent() {
               <PortalContent html={s.html} />
               <Field label="Portal username" value={name} onChange={N} />
               <Field label="Portal password" value={pwd} onChange={P} secure />
+              {(s.portalFields || []).map((f) => (
+                <Field
+                  key={f.id}
+                  label={`${f.label}${f.required ? " *" : ""}`}
+                  value={testFields[f.key] || ""}
+                  numeric={f.type === "number"}
+                  placeholder={f.placeholder || f.label}
+                  onChange={(val: string) =>
+                    setTestFields((prev) => ({ ...prev, [f.key]: val }))
+                  }
+                />
+              ))}
               <Notice>
                 Policy check preview only. On a live hotspot, guests sign in
                 from the captive portal page.

@@ -55,6 +55,7 @@ object RootHelperMain {
   @Volatile private var upstreamTable: String = "main"
   @Volatile private var tcSupported: Boolean = false
   @Volatile private var dnsSocket: DatagramSocket? = null
+  private var upstreamCheckTick: Int = 0
   private val dnsPool = Executors.newCachedThreadPool()
 
   private val prevCounters = ConcurrentHashMap<String, Pair<Long, Long>>() // ip -> (upBytes, downBytes)
@@ -334,7 +335,7 @@ object RootHelperMain {
     val devMatch = Regex("""\bdev\s+(\S+)""").find(out)
     val tableMatch = Regex("""\btable\s+(\S+)""").find(out)
     val dev = devMatch?.groupValues?.getOrNull(1) ?: ""
-    if (dev.isNotBlank() && dev != apIface && dev != "lo") {
+    if (dev.isNotBlank() && dev != apIface && dev != "lo" && !dev.startsWith("dummy")) {
       upstreamIface = dev
       val tbl = tableMatch?.groupValues?.getOrNull(1)
       if (!tbl.isNullOrBlank()) {
@@ -345,11 +346,21 @@ object RootHelperMain {
           ?: Regex("""lookup\s+(\S+)""").find(shOut("ip route show table all | grep -m1 'default.*dev ${Regex.escape(dev)}'"))
         upstreamTable = rMatch?.groupValues?.getOrNull(1) ?: dev
       }
-    } else {
-      val ifaces = ipv4Interfaces().keys.filter { it != "lo" && it != apIface }
-      upstreamIface = ifaces.firstOrNull { !it.startsWith("dummy") } ?: ""
-      upstreamTable = if (upstreamIface.isNotBlank()) upstreamIface else "main"
+      return
     }
+    // Fallback: inspect all kernel routing tables for any active non-AP default route
+    val defaultsOut = shOut("ip route show table all 2>/dev/null | grep -E '^default\\b'")
+    for (line in defaultsOut.lineSequence()) {
+      val d = Regex("""\bdev\s+(\S+)""").find(line)?.groupValues?.getOrNull(1) ?: continue
+      if (d == apIface || d == "lo" || d.startsWith("dummy")) continue
+      val t = Regex("""\btable\s+(\S+)""").find(line)?.groupValues?.getOrNull(1) ?: "main"
+      upstreamIface = d
+      upstreamTable = t
+      return
+    }
+    val ifaces = ipv4Interfaces().keys.filter { it != "lo" && it != apIface && !it.startsWith("dummy") }
+    upstreamIface = ifaces.firstOrNull() ?: ""
+    upstreamTable = if (upstreamIface.isNotBlank()) upstreamIface else "main"
   }
 
   private fun setupFirewallAndNat() {
@@ -490,6 +501,15 @@ object RootHelperMain {
   // ------------------------------------------------ Kernel Stats & ARP
 
   private fun pollTrafficAndNeighbors() {
+    if (++upstreamCheckTick >= 3) {
+      upstreamCheckTick = 0
+      val prevIface = upstreamIface
+      val prevTable = upstreamTable
+      detectUpstream()
+      if (upstreamIface != prevIface || upstreamTable != prevTable) {
+        synchronized(fwLock) { setupNatAndRouteRules() }
+      }
+    }
     val arpMap = LinkedHashMap<String, String>()
     shOut("cat /proc/net/arp 2>/dev/null || true").lineSequence().drop(1).forEach { line ->
       val cols = line.trim().split(Regex("\\s+"))

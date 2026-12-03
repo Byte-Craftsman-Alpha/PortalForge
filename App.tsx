@@ -1,13 +1,13 @@
-import React, { useEffect, useState, useRef, useCallback } from "react";
+import React, { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import {
   View,
   Platform,
   useWindowDimensions,
   useColorScheme,
   ActivityIndicator,
-  Animated,
   AppState,
 } from "react-native";
+import Reanimated, { FadeInDown, FadeOutDown } from "react-native-reanimated";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { useFonts } from "expo-font";
@@ -20,7 +20,7 @@ import {
 } from "@react-navigation/native";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { initial, Model, log, Device } from "./lib/model";
+import { initial, Model, log, Device, DEFAULT_WEBHOOK } from "./lib/model";
 import { Ctx, Page, pageIcons, pageNames, Dialog, useApp } from "./lib/context";
 import { bridge, config } from "./lib/bridge";
 import {
@@ -353,7 +353,6 @@ function Root() {
     [page, PageSet] = useState<Page>("Overview"),
     [modal, show] = useState<Dialog | null>(null),
     [toast, Toast] = useState(""),
-    [now, Now] = useState(Date.now()),
     [loadError, LoadError] = useState("");
   const { width } = useWindowDimensions(),
     scheme = useColorScheme(),
@@ -392,6 +391,13 @@ function Root() {
             mode: "gateway",
           };
         }
+        v = {
+          portalFields: [],
+          directory: [],
+          denialMessage: "",
+          webhook: DEFAULT_WEBHOOK,
+          ...v,
+        };
         if (!bridge || !(await bridge.isActive())) {
           v = { ...v, active: false, devices: [], nativeInfo: undefined };
         } else {
@@ -468,22 +474,19 @@ function Root() {
         notify("Unable to read the native hotspot status.");
       }
     } else {
-      Now(Date.now());
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 200));
     }
   }, [notify]);
   useEffect(() => {
-    let ct = 0;
+    if (!s?.active) return;
     const timer = setInterval(() => {
-      const time = Date.now();
-      Now(time);
-      if (++ct % 3 === 0 && stateRef.current?.active) {
-        void refresh();
-      }
-    }, 1000);
+      void refresh();
+    }, 3000);
     return () => clearInterval(timer);
-  }, [refresh]);
-  const cfg = s ? `${s.html}|${s.python}|${JSON.stringify(s.users)}` : "";
+  }, [s?.active, refresh]);
+  const cfg = s
+    ? `${s.html}|${s.python}|${s.denialMessage || ""}|${JSON.stringify(s.portalFields || [])}|${JSON.stringify(s.directory || [])}|${JSON.stringify(s.webhook || {})}|${JSON.stringify(s.users)}`
+    : "";
   useEffect(() => {
     const v = stateRef.current;
     if (v?.active && bridge)
@@ -500,10 +503,24 @@ function Root() {
     s?.theme === "light" || (s?.theme === "system" && scheme === "light")
       ? light
       : dark;
-  const go = (p: Page) => {
+  const go = useCallback((p: Page) => {
     if (ref.isReady()) ref.navigate(p);
     PageSet(p);
-  };
+  }, []);
+  const ctxValue = useMemo(
+    () => ({
+      s: s as Model,
+      set: set as React.Dispatch<React.SetStateAction<Model>>,
+      modal,
+      show,
+      go,
+      notify,
+      wide,
+      compact,
+      refresh,
+    }),
+    [s, modal, go, notify, wide, compact, refresh],
+  );
   if ((!fonts && !error) || !s)
     return (
       <View
@@ -519,20 +536,7 @@ function Root() {
     );
   return (
     <Theme.Provider value={t}>
-      <Ctx.Provider
-        value={{
-          s,
-          set: set as React.Dispatch<React.SetStateAction<Model>>,
-          modal,
-          show,
-          go,
-          notify,
-          now,
-          wide,
-          compact,
-          refresh,
-        }}
-      >
+      <Ctx.Provider value={ctxValue}>
         <SafeAreaView style={{ flex: 1, backgroundColor: t.bg }}>
           <StatusBar style={t === dark ? "light" : "dark"} />
           <View style={{ flex: 1, flexDirection: "row" }}>
@@ -561,6 +565,7 @@ function Root() {
                   tabBar={() => null}
                   screenOptions={{
                     headerShown: false,
+                    lazy: true,
                     sceneStyle: { backgroundColor: t.bg },
                     animation: "fade",
                   }}
@@ -575,7 +580,9 @@ function Root() {
           </View>
           <Dialogs />
           {!!toast && (
-            <View
+            <Reanimated.View
+              entering={FadeInDown.duration(160)}
+              exiting={FadeOutDown.duration(140)}
               pointerEvents="none"
               style={{
                 position: "absolute",
@@ -603,7 +610,7 @@ function Root() {
                   </T>
                 </Row>
               </Panel>
-            </View>
+            </Reanimated.View>
           )}
         </SafeAreaView>
       </Ctx.Provider>

@@ -1,4 +1,4 @@
-import React, { createContext, useContext } from "react";
+import React, { createContext, useContext, useEffect, useState } from "react";
 import {
   View,
   Text,
@@ -15,8 +15,11 @@ import Animated, {
   useSharedValue,
   useAnimatedStyle,
   withTiming,
+  withSpring,
   ReduceMotion,
 } from "react-native-reanimated";
+import { duration } from "../lib/model";
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 export const dark = {
   bg: "#0e1017",
   side: "#12151e",
@@ -144,21 +147,75 @@ export function Click({
   disabled = false,
 }: any) {
   const t = useT();
+  const scale = useSharedValue(1);
+  const pressed = useSharedValue(0);
+  const hovered = useSharedValue(0);
+  const hoverBg = t.hover;
+  const motion = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value }],
+    opacity: disabled ? 0.45 : pressed.value ? 0.8 : 1,
+    ...(hovered.value ? { backgroundColor: hoverBg } : {}),
+  }));
   return (
-    <Pressable
+    <AnimatedPressable
       hitSlop={4}
       accessibilityRole="button"
       accessibilityLabel={label}
       disabled={disabled}
+      onHoverIn={() => {
+        hovered.value = 1;
+      }}
+      onHoverOut={() => {
+        hovered.value = 0;
+      }}
+      onPressIn={() => {
+        pressed.value = 1;
+        scale.value = withTiming(0.985, {
+          duration: 75,
+          reduceMotion: ReduceMotion.System,
+        });
+      }}
+      onPressOut={() => {
+        pressed.value = 0;
+        scale.value = withSpring(1, {
+          damping: 18,
+          stiffness: 380,
+          reduceMotion: ReduceMotion.System,
+        });
+      }}
       onPress={onPress}
-      style={(state: any) => [
-        style,
-        { opacity: disabled ? 0.45 : state.pressed ? 0.75 : 1 },
-        state.hovered && { backgroundColor: t.hover },
-      ]}
+      style={[style, motion]}
     >
       {children}
-    </Pressable>
+    </AnimatedPressable>
+  );
+}
+export function UptimeText({
+  since,
+  active,
+  prefix = "",
+  fallback = "Stopped",
+  size = 12,
+  color,
+}: {
+  since: number;
+  active: boolean;
+  prefix?: string;
+  fallback?: string;
+  size?: number;
+  color?: string;
+}) {
+  const [tick, setTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setTick(Date.now());
+    const id = setInterval(() => setTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active, since]);
+  return (
+    <T size={size} color={color}>
+      {active ? `${prefix}${duration(tick - since)}` : fallback}
+    </T>
   );
 }
 export function Button({
@@ -172,61 +229,72 @@ export function Button({
 }: any) {
   const t = useT();
   const scale = useSharedValue(1);
-  const motion = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }],
-  }));
+  const pressed = useSharedValue(0);
+  const hovered = useSharedValue(0);
   let primary = kind === "primary",
     danger = kind === "danger";
   let col = primary ? "#21182e" : danger ? "#efa1ac" : t.text;
+  const hoverBorder = primary ? "#e1d4ff" : t.faint;
+  const motion = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value }],
+    opacity: disabled ? 0.45 : pressed.value ? 0.75 : 1,
+    ...(hovered.value ? { borderColor: hoverBorder } : {}),
+  }));
   return (
-    <Animated.View style={motion}>
-      <Pressable
-        hitSlop={4}
-        accessibilityRole="button"
-        accessibilityLabel={label}
-        disabled={disabled}
-        onPressIn={() => {
-          scale.value = withTiming(0.975, {
-            duration: 85,
-            reduceMotion: ReduceMotion.System,
-          });
-        }}
-        onPressOut={() => {
-          scale.value = withTiming(1, {
-            duration: 130,
-            reduceMotion: ReduceMotion.System,
-          });
-        }}
-        onPress={onPress}
-        style={(st: any) => [
-          {
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 8,
-            borderRadius: 7,
-            paddingHorizontal: small ? 12 : 16,
-            minHeight: small ? 33 : 40,
-            paddingVertical: 7,
-            backgroundColor: primary
-              ? "#b7a1ee"
-              : danger
-                ? "#40252e"
-                : t.raised,
-            borderWidth: 1,
-            borderColor: primary ? "#c5b2ef" : danger ? "#63404a" : t.border,
-            opacity: disabled ? 0.45 : st.pressed ? 0.75 : 1,
-          },
-          st.hovered && { borderColor: primary ? "#e1d4ff" : t.faint },
-          style,
-        ]}
-      >
-        {icon && <I name={icon} size={small ? 14 : 16} color={col} />}
-        <T size={small ? 11 : 12} weight="bold" color={col}>
-          {label}
-        </T>
-      </Pressable>
-    </Animated.View>
+    <AnimatedPressable
+      hitSlop={4}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={disabled}
+      onHoverIn={() => {
+        hovered.value = 1;
+      }}
+      onHoverOut={() => {
+        hovered.value = 0;
+      }}
+      onPressIn={() => {
+        pressed.value = 1;
+        scale.value = withTiming(0.97, {
+          duration: 70,
+          reduceMotion: ReduceMotion.System,
+        });
+      }}
+      onPressOut={() => {
+        pressed.value = 0;
+        scale.value = withSpring(1, {
+          damping: 16,
+          stiffness: 400,
+          reduceMotion: ReduceMotion.System,
+        });
+      }}
+      onPress={onPress}
+      style={[
+        {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 8,
+          borderRadius: 7,
+          paddingHorizontal: small ? 12 : 16,
+          minHeight: small ? 33 : 40,
+          paddingVertical: 7,
+          backgroundColor: primary
+            ? "#b7a1ee"
+            : danger
+              ? "#40252e"
+              : t.raised,
+          borderWidth: 1,
+          borderColor: primary ? "#c5b2ef" : danger ? "#63404a" : t.border,
+        },
+        style,
+        motion,
+      ]}
+    >
+      {icon && <I name={icon} size={small ? 14 : 16} color={col} />}
+      <T size={small ? 11 : 12} weight="bold" color={col}>
+        {label}
+      </T>
+    </AnimatedPressable>
   );
 }
 export function IconBtn({ name, onPress, label, filled = false }: any) {

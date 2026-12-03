@@ -91,6 +91,22 @@ class PortalHotspotModule : Module() {
         activeServer?.kickIp(ip)
       }
     }
+
+    AsyncFunction("resetUserUsage") { username: String ->
+      synchronized(stateLock) {
+        activeServer?.resetUserUsage(username)
+      }
+    }
+
+    AsyncFunction("hashPassword") { password: String, salt: String, promise: Promise ->
+      Thread({
+        try {
+          promise.resolve(GuestServer.pbkdf2(password, salt))
+        } catch (t: Throwable) {
+          promise.reject(E_START, t.message ?: "Password hashing failed.", t)
+        }
+      }, "pf-pbkdf2").start()
+    }
   }
 
   // --------------------------------------------------------------- lifecycle
@@ -148,6 +164,7 @@ class PortalHotspotModule : Module() {
         guest = GuestServer("0.0.0.0", cfgObj)
         guest.engineMode = "gateway"
         guest.proxyPort = 0
+        guest.webhookVerifier = buildUpstreamWebhookVerifier(ctx.applicationContext, cfgObj)
 
         controller = RootGatewayController(ctx.applicationContext, guest)
         val ready = controller.start(ssidValue, bandValue)
@@ -159,15 +176,24 @@ class PortalHotspotModule : Module() {
           override fun onClientAuthenticated(ip: String, username: String) {
             val auth = guest.authorizeClient(ip)
             if (auth.allowed) {
+              synchronized(stateLock) {
+                lastPushedRates[ip] = auth.bandwidthMbps
+              }
               controller.allowClient(ip, auth.bandwidthMbps)
             }
           }
 
           override fun onClientRevoked(ip: String, reason: String) {
+            synchronized(stateLock) {
+              lastPushedRates.remove(ip)
+            }
             controller.revokeClient(ip)
           }
 
           override fun onClientKicked(ip: String) {
+            synchronized(stateLock) {
+              lastPushedRates.remove(ip)
+            }
             controller.kickClient(ip)
           }
         }
@@ -267,6 +293,7 @@ class PortalHotspotModule : Module() {
               guest.engineMode = "proxy"
               guest.proxyPort = GuestProxyServer.DEFAULT_PORT
               guest.portalHostProvider = { ip }
+              guest.webhookVerifier = buildUpstreamWebhookVerifier(ctx.applicationContext, cfgObj)
 
               val appCtx = ctx.applicationContext
               val proxy = GuestProxyServer(
@@ -369,19 +396,75 @@ class PortalHotspotModule : Module() {
   }
 
   private fun configure(configJson: String) {
-    val (server, controller) = synchronized(stateLock) {
+    val cfgObj = JSONObject(configJson)
+    val (server, controller, ctx) = synchronized(stateLock) {
       val s = activeServer
       if (s == null) {
         pendingConfig = configJson
       }
-      s to activeRootController
+      Triple(s, activeRootController, appContextRef)
     }
     if (server != null) {
-      server.update(JSONObject(configJson))
+      if (ctx != null) {
+        server.webhookVerifier = buildUpstreamWebhookVerifier(ctx, cfgObj)
+      }
+      server.update(cfgObj)
       if (controller != null) {
-        server.authorizedClients().forEach { (ip, acct) ->
-          controller.allowClient(ip, acct.bandwidthMbps)
+        val current = server.authorizedClients()
+        val activeMap = HashMap<String, Double>()
+        current.forEach { (ip, acct) -> activeMap[ip] = acct.bandwidthMbps }
+        val prevSnapshot = synchronized(stateLock) { lastPushedRates }
+        current.forEach { (ip, acct) ->
+          if (prevSnapshot[ip] != acct.bandwidthMbps) {
+            controller.allowClient(ip, acct.bandwidthMbps)
+          }
         }
+        synchronized(stateLock) {
+          lastPushedRates.clear()
+          lastPushedRates.putAll(activeMap)
+        }
+      }
+    }
+  }
+
+  private fun buildUpstreamWebhookVerifier(
+    ctx: Context,
+    cfgObj: JSONObject,
+  ): ((String, String, Map<String, String>) -> GuestServer.WebhookDecision)? {
+    val wh = cfgObj.optJSONObject("webhook") ?: return null
+    if (!wh.optBoolean("enabled", false)) return null
+    val rawUrl = wh.optString("url", "").trim()
+    if (rawUrl.isBlank()) return null
+    val secret = wh.optString("secret", "")
+    val timeoutMs = wh.optInt("timeoutMs", 3000).coerceIn(500, 15000)
+    val failOpen = wh.optBoolean("failOpen", false)
+    return { username, ip, fields ->
+      try {
+        val targetUrl = java.net.URL(rawUrl)
+        val net = findUpstreamNetwork(ctx)
+        val conn = (net?.openConnection(targetUrl) ?: targetUrl.openConnection()) as java.net.HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = timeoutMs
+        conn.readTimeout = timeoutMs
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        if (secret.isNotBlank()) conn.setRequestProperty("X-PortalForge-Secret", secret)
+        val payload = JSONObject()
+          .put("username", username)
+          .put("ip", ip)
+          .put("fields", JSONObject(fields as Map<*, *>))
+          .toString()
+        conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        val respText = (if (code >= 400) conn.errorStream else conn.inputStream)
+          ?.bufferedReader()?.use { it.readText() } ?: ""
+        conn.disconnect()
+        val json = runCatching { JSONObject(respText) }.getOrNull()
+        val allowed = if (json != null && json.has("allowed")) json.optBoolean("allowed", false) else code in 200..299
+        val msg = json?.optString("message", "") ?: ""
+        GuestServer.WebhookDecision(allowed, msg)
+      } catch (_: Throwable) {
+        if (failOpen) GuestServer.WebhookDecision(true, "") else GuestServer.WebhookDecision(false, "Verification server unreachable.")
       }
     }
   }
@@ -493,6 +576,7 @@ class PortalHotspotModule : Module() {
     private var proxyPortValue: Int = 0
     private var running: Boolean = false
     private var pendingConfig: String? = null
+    private val lastPushedRates = HashMap<String, Double>()
 
     fun stopHotspot() {
       val ctx: Context?
@@ -514,6 +598,7 @@ class PortalHotspotModule : Module() {
         proxyPortValue = 0
         running = false
         pendingConfig = null
+        lastPushedRates.clear()
       }
       ctx?.let { PortalService.stop(it) }
     }
