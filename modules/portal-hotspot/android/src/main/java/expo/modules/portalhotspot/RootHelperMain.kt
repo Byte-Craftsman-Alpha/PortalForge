@@ -38,7 +38,6 @@ import java.util.concurrent.TimeUnit
  * 5. Stream ARP neighbor + exact kernel byte deltas back to PortalHotspotModule.
  */
 object RootHelperMain {
-  private const val DNS_PORT = 5353
   private const val PORTAL_PORT = 8080
   private const val UPSTREAM_DNS = "8.8.8.8"
 
@@ -54,6 +53,7 @@ object RootHelperMain {
   @Volatile private var upstreamIface: String = ""
   @Volatile private var upstreamTable: String = "main"
   @Volatile private var tcSupported: Boolean = false
+  @Volatile private var dnsPort: Int = 15353
   @Volatile private var dnsSocket: DatagramSocket? = null
   private var upstreamCheckTick: Int = 0
   private val dnsPool = Executors.newCachedThreadPool()
@@ -105,10 +105,19 @@ object RootHelperMain {
     gatewayIp = detected.second
     subnetCidr = gatewayIp.substringBeforeLast('.') + ".0/24"
 
-    detectUpstream()
-    startDnsServer()
-    setupFirewallAndNat()
-    tcSupported = setupTcBase()
+    try {
+      detectUpstream()
+      startDnsServer()
+      setupFirewallAndNat()
+      tcSupported = setupTcBase()
+    } catch (t: Throwable) {
+      cleanupFirewallAndTc()
+      runCatching { dnsSocket?.close() }
+      dnsPool.shutdownNow()
+      stopOpenLocalOnlyHotspot(apHolder.wifiService)
+      emit("ERROR", JSONObject().put("message", t.message ?: "Failed to initialize root gateway networking."))
+      return
+    }
 
     emit(
       "READY",
@@ -117,6 +126,7 @@ object RootHelperMain {
         .put("iface", apIface)
         .put("ip", gatewayIp)
         .put("upstream", upstreamIface)
+        .put("dnsPort", dnsPort)
         .put("tc", tcSupported),
     )
 
@@ -192,7 +202,114 @@ object RootHelperMain {
     val wifiService: Any? = null,
     val actualSsid: String = "",
     val error: String? = null,
+    val code: Int = -1,
   )
+
+  private fun describeHotspotCode(code: Int, prefix: String): String = when (code) {
+    1 -> "No Wi-Fi channel is available for the Open Wi-Fi AP (code 1)."
+    3 -> "Another Wi-Fi hotspot is active or Wi-Fi mode is incompatible (code 3). Turn off Android Hotspot or Airplane mode and retry."
+    4 -> "Temporary hotspot blocked by system policy or disabled Location (code 4)."
+    else -> "$prefix (code $code)."
+  }
+
+  @SuppressLint("PrivateApi")
+  private fun attemptStartOpenHotspot(
+    wifiService: Any,
+    softApConfig: SoftApConfiguration,
+    ssid: String,
+  ): ApHolder {
+    val latch = CountDownLatch(1)
+    var startedSsid = ssid
+    var failedCode = -1
+
+    // Dynamic Binder implementing android.net.wifi.ILocalOnlyHotspotCallback
+    val callbackIface = Class.forName("android.net.wifi.ILocalOnlyHotspotCallback")
+    val callbackStub = object : Binder(), IInterface {
+      init {
+        attachInterface(this, "android.net.wifi.ILocalOnlyHotspotCallback")
+      }
+
+      override fun asBinder(): IBinder = this
+
+      override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+        val descriptor = "android.net.wifi.ILocalOnlyHotspotCallback"
+        return when (code) {
+          INTERFACE_TRANSACTION -> {
+            reply?.writeString(descriptor)
+            true
+          }
+          FIRST_CALL_TRANSACTION -> { // onHotspotStarted(SoftApConfiguration)
+            data.enforceInterface(descriptor)
+            if (data.readInt() != 0) {
+              val cfg = SoftApConfiguration.CREATOR.createFromParcel(data)
+              @Suppress("DEPRECATION")
+              val cfgSsid = cfg.ssid?.trim('"')
+              if (!cfgSsid.isNullOrBlank()) startedSsid = cfgSsid
+            }
+            latch.countDown()
+            true
+          }
+          FIRST_CALL_TRANSACTION + 1 -> { // onHotspotStopped()
+            data.enforceInterface(descriptor)
+            running = false
+            true
+          }
+          FIRST_CALL_TRANSACTION + 2 -> { // onHotspotFailed(int)
+            data.enforceInterface(descriptor)
+            failedCode = data.readInt()
+            latch.countDown()
+            true
+          }
+          else -> super.onTransact(code, data, reply, flags)
+        }
+      }
+    }
+
+    val callbackProxy = java.lang.reflect.Proxy.newProxyInstance(
+      callbackIface.classLoader,
+      arrayOf(callbackIface),
+    ) { _, method, _ ->
+      when (method.name) {
+        "asBinder" -> callbackStub
+        "toString" -> "PortalForgeLohsCallback"
+        "hashCode" -> System.identityHashCode(callbackStub)
+        "equals" -> false
+        else -> null
+      }
+    }
+
+    val bundle = Bundle()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      val attrBuilderClass = Class.forName("android.content.AttributionSource\$Builder")
+      val attrBuilder = attrBuilderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(0)
+      attrBuilderClass.getMethod("setPackageName", String::class.java).invoke(attrBuilder, "root")
+      val attrSource = attrBuilderClass.getMethod("build").invoke(attrBuilder) as android.os.Parcelable
+      bundle.putParcelable("EXTRA_PARAM_KEY_ATTRIBUTION_SOURCE", attrSource)
+    }
+
+    val methods = wifiService.javaClass.methods.filter { it.name == "startLocalOnlyHotspot" }
+    val m6 = methods.firstOrNull { it.parameterCount == 6 }
+    val m5 = methods.firstOrNull { it.parameterCount == 5 }
+    val m4 = methods.firstOrNull { it.parameterCount == 4 }
+
+    val rc: Int = when {
+      m6 != null -> m6.invoke(wifiService, callbackProxy, "root", null, softApConfig, bundle, false) as Int
+      m5 != null -> m5.invoke(wifiService, callbackProxy, "root", null, softApConfig, bundle) as Int
+      m4 != null -> m4.invoke(wifiService, callbackProxy, "root", null, bundle) as Int
+      else -> return ApHolder(error = "Unsupported IWifiManager.startLocalOnlyHotspot signature.")
+    }
+
+    if (rc != 0) {
+      return ApHolder(error = describeHotspotCode(rc, "startLocalOnlyHotspot rejected request"), code = rc)
+    }
+    if (!latch.await(12, TimeUnit.SECONDS)) {
+      return ApHolder(error = "Timed out waiting for Open AP hotspot startup.")
+    }
+    if (failedCode >= 0) {
+      return ApHolder(error = describeHotspotCode(failedCode, "Open AP hotspot failed"), code = failedCode)
+    }
+    return ApHolder(wifiService = wifiService, actualSsid = startedSsid)
+  }
 
   @SuppressLint("PrivateApi")
   private fun startOpenLocalOnlyHotspot(ssid: String, bandArg: String): ApHolder {
@@ -221,99 +338,15 @@ object RootHelperMain {
       }
       val softApConfig = builderClass.getMethod("build").invoke(builder) as SoftApConfiguration
 
-      val latch = CountDownLatch(1)
-      var startedSsid = ssid
-      var failedCode = -1
-
-      // Dynamic Binder implementing android.net.wifi.ILocalOnlyHotspotCallback
-      val callbackIface = Class.forName("android.net.wifi.ILocalOnlyHotspotCallback")
-      val callbackStub = object : Binder(), IInterface {
-        init {
-          attachInterface(this, "android.net.wifi.ILocalOnlyHotspotCallback")
-        }
-
-        override fun asBinder(): IBinder = this
-
-        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-          val descriptor = "android.net.wifi.ILocalOnlyHotspotCallback"
-          return when (code) {
-            INTERFACE_TRANSACTION -> {
-              reply?.writeString(descriptor)
-              true
-            }
-            FIRST_CALL_TRANSACTION -> { // onHotspotStarted(SoftApConfiguration)
-              data.enforceInterface(descriptor)
-              if (data.readInt() != 0) {
-                val cfg = SoftApConfiguration.CREATOR.createFromParcel(data)
-                @Suppress("DEPRECATION")
-                val cfgSsid = cfg.ssid?.trim('"')
-                if (!cfgSsid.isNullOrBlank()) startedSsid = cfgSsid
-              }
-              latch.countDown()
-              true
-            }
-            FIRST_CALL_TRANSACTION + 1 -> { // onHotspotStopped()
-              data.enforceInterface(descriptor)
-              running = false
-              true
-            }
-            FIRST_CALL_TRANSACTION + 2 -> { // onHotspotFailed(int)
-              data.enforceInterface(descriptor)
-              failedCode = data.readInt()
-              latch.countDown()
-              true
-            }
-            else -> super.onTransact(code, data, reply, flags)
-          }
-        }
+      var res = attemptStartOpenHotspot(wifiService, softApConfig, ssid)
+      if (res.code == 3) {
+        // Conflicting SoftAp / LocalOnlyHotspot active: stop existing AP cleanly without altering config and retry once
+        stopOpenLocalOnlyHotspot(wifiService)
+        sh("cmd wifi stop-softap 2>/dev/null || true")
+        Thread.sleep(1200)
+        res = attemptStartOpenHotspot(wifiService, softApConfig, ssid)
       }
-
-      val callbackProxy = java.lang.reflect.Proxy.newProxyInstance(
-        callbackIface.classLoader,
-        arrayOf(callbackIface),
-      ) { _, method, _ ->
-        when (method.name) {
-          "asBinder" -> callbackStub
-          "toString" -> "PortalForgeLohsCallback"
-          "hashCode" -> System.identityHashCode(callbackStub)
-          "equals" -> false
-          else -> null
-        }
-      }
-
-      val bundle = Bundle()
-      // AttributionSource for Android 12+
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        val attrBuilderClass = Class.forName("android.content.AttributionSource\$Builder")
-        val attrBuilder = attrBuilderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(0)
-        attrBuilderClass.getMethod("setPackageName", String::class.java).invoke(attrBuilder, "root")
-        val attrSource = attrBuilderClass.getMethod("build").invoke(attrBuilder) as android.os.Parcelable
-        bundle.putParcelable("EXTRA_PARAM_KEY_ATTRIBUTION_SOURCE", attrSource)
-      }
-
-      // Invoke IWifiManager.startLocalOnlyHotspot(...) matching Android 13/14/15/16 signatures
-      val methods = wifiService.javaClass.methods.filter { it.name == "startLocalOnlyHotspot" }
-      val m6 = methods.firstOrNull { it.parameterCount == 6 }
-      val m5 = methods.firstOrNull { it.parameterCount == 5 }
-      val m4 = methods.firstOrNull { it.parameterCount == 4 }
-
-      val rc: Int = when {
-        m6 != null -> m6.invoke(wifiService, callbackProxy, "root", null, softApConfig, bundle, false) as Int
-        m5 != null -> m5.invoke(wifiService, callbackProxy, "root", null, softApConfig, bundle) as Int
-        m4 != null -> m4.invoke(wifiService, callbackProxy, "root", null, bundle) as Int
-        else -> return ApHolder(error = "Unsupported IWifiManager.startLocalOnlyHotspot signature.")
-      }
-
-      if (rc != 0) {
-        return ApHolder(error = "startLocalOnlyHotspot rejected request with code $rc")
-      }
-      if (!latch.await(12, TimeUnit.SECONDS)) {
-        return ApHolder(error = "Timed out waiting for Open AP hotspot startup.")
-      }
-      if (failedCode >= 0) {
-        return ApHolder(error = "Open AP hotspot failed with reason $failedCode")
-      }
-      ApHolder(wifiService = wifiService, actualSsid = startedSsid)
+      res
     } catch (t: Throwable) {
       val msg = t.cause?.message ?: t.message ?: "Failed to start Open Wi-Fi AP"
       ApHolder(error = msg)
@@ -374,8 +407,8 @@ object RootHelperMain {
 
     // Allow portal HTTP + captive DNS on AP interface in INPUT
     sh("iptables -I INPUT 1 -i $apIface -p tcp --dport $PORTAL_PORT -j ACCEPT")
-    sh("iptables -I INPUT 2 -i $apIface -p udp --dport $DNS_PORT -j ACCEPT")
-    sh("iptables -I INPUT 3 -i $apIface -p tcp --dport $DNS_PORT -j ACCEPT")
+    sh("iptables -I INPUT 2 -i $apIface -p udp --dport $dnsPort -j ACCEPT")
+    sh("iptables -I INPUT 3 -i $apIface -p tcp --dport $dnsPort -j ACCEPT")
 
     // Prevent IPv6 bypass on AP interface
     sh("ip6tables -I FORWARD 1 -i $apIface -j DROP 2>/dev/null || true")
@@ -387,9 +420,9 @@ object RootHelperMain {
     sh("iptables -t nat -I PREROUTING 1 -i $apIface -j PF_NAT_PRE")
 
     // Default captive rules in PF_NAT_PRE:
-    // 1-2. Intercept all DNS UDP/TCP 53 -> our GuestDnsServer on 5353
-    sh("iptables -t nat -A PF_NAT_PRE -p udp --dport 53 -j REDIRECT --to-ports $DNS_PORT")
-    sh("iptables -t nat -A PF_NAT_PRE -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT")
+    // 1-2. Intercept all DNS UDP/TCP 53 -> our GuestDnsServer on $dnsPort
+    sh("iptables -t nat -A PF_NAT_PRE -p udp --dport 53 -j REDIRECT --to-ports $dnsPort")
+    sh("iptables -t nat -A PF_NAT_PRE -p tcp --dport 53 -j REDIRECT --to-ports $dnsPort")
     // 3. Unauthenticated HTTP port 80 -> portal port 8080 (authed clients get inserted at index 3 BEFORE this!)
     sh("iptables -t nat -A PF_NAT_PRE -p tcp --dport 80 -j REDIRECT --to-ports $PORTAL_PORT")
 
@@ -482,8 +515,8 @@ object RootHelperMain {
     if (apIface.isNotBlank()) {
       sh("ip rule del iif $apIface pref 11500 2>/dev/null || true")
       sh("while iptables -D INPUT -i $apIface -p tcp --dport $PORTAL_PORT -j ACCEPT 2>/dev/null; do :; done")
-      sh("while iptables -D INPUT -i $apIface -p udp --dport $DNS_PORT -j ACCEPT 2>/dev/null; do :; done")
-      sh("while iptables -D INPUT -i $apIface -p tcp --dport $DNS_PORT -j ACCEPT 2>/dev/null; do :; done")
+      sh("while iptables -D INPUT -i $apIface -p udp --dport $dnsPort -j ACCEPT 2>/dev/null; do :; done")
+      sh("while iptables -D INPUT -i $apIface -p tcp --dport $dnsPort -j ACCEPT 2>/dev/null; do :; done")
       sh("while ip6tables -D FORWARD -i $apIface -j DROP 2>/dev/null; do :; done")
       sh("while ip6tables -D FORWARD -o $apIface -j DROP 2>/dev/null; do :; done")
       sh("while iptables -D FORWARD -i $apIface -j PF_FWD 2>/dev/null; do :; done")
@@ -562,10 +595,27 @@ object RootHelperMain {
     emit("TRAFFIC", JSONObject().put("clients", arr))
   }
 
-  // ------------------------------------------------ Captive DNS Server (5353)
+  // ------------------------------------------------ Captive DNS Server (Dynamic Port)
+
+  private fun bindDnsSocket(): DatagramSocket {
+    val candidates = intArrayOf(15353, 25353, 35353, 0)
+    var lastErr: Throwable? = null
+    for (p in candidates) {
+      try {
+        val sock = DatagramSocket(null)
+        sock.reuseAddress = true
+        sock.bind(InetSocketAddress("0.0.0.0", p))
+        dnsPort = sock.localPort
+        return sock
+      } catch (t: Throwable) {
+        lastErr = t
+      }
+    }
+    throw lastErr ?: IllegalStateException("Unable to bind captive DNS UDP socket.")
+  }
 
   private fun startDnsServer() {
-    val sock = DatagramSocket(InetSocketAddress("0.0.0.0", DNS_PORT))
+    val sock = bindDnsSocket()
     dnsSocket = sock
     Thread({
       val buf = ByteArray(1500)

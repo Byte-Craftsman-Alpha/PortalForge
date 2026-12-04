@@ -542,7 +542,7 @@ class PortalHotspotModule : Module() {
       WifiManager.LocalOnlyHotspotCallback.ERROR_NO_CHANNEL ->
         "No Wi-Fi channel is available for a temporary network."
       WifiManager.LocalOnlyHotspotCallback.ERROR_INCOMPATIBLE_MODE ->
-        "The current Wi-Fi state is incompatible with a temporary hotspot."
+        "Another Wi-Fi hotspot is active or Wi-Fi mode is incompatible. Turn off system Hotspot and try again."
       WifiManager.LocalOnlyHotspotCallback.ERROR_TETHERING_DISALLOWED ->
         "This device does not allow creating a temporary hotspot."
       WifiManager.LocalOnlyHotspotCallback.ERROR_GENERIC ->

@@ -2,7 +2,7 @@
   "expo": {
     "name": "PortalForge",
     "slug": "portalforge",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "app.portalforge.console",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "backgroundColor": "#171a25",
         "foregroundImage": "./assets/android-icon-foreground.png"

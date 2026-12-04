@@ -47,6 +47,26 @@ class RootGatewayController(
     val latch = CountDownLatch(1)
     var readyInfo: ReadyInfo? = null
     var errorMsg: String? = null
+    val stderrBuf = StringBuilder()
+
+    val errThread = Thread({
+      try {
+        val eb = BufferedReader(InputStreamReader(p.errorStream))
+        while (!stopped) {
+          val line = eb.readLine() ?: break
+          synchronized(stderrBuf) {
+            if (stderrBuf.length < 600) {
+              if (stderrBuf.isNotEmpty()) stderrBuf.append('\n')
+              stderrBuf.append(line)
+            }
+          }
+        }
+      } catch (_: Throwable) {
+      }
+    }, "pf-root-err").apply {
+      isDaemon = true
+      start()
+    }
 
     readerThread = Thread({
       try {
@@ -95,8 +115,14 @@ class RootGatewayController(
       throw IllegalStateException(errorMsg)
     }
     return readyInfo ?: run {
+      val detail = synchronized(stderrBuf) { stderrBuf.toString().trim() }
       stop()
-      throw IllegalStateException("Root gateway terminated unexpectedly (ensure Magisk root is granted to PortalForge).")
+      val msg = if (detail.isNotBlank()) {
+        "Root gateway exited: $detail"
+      } else {
+        "Root gateway terminated unexpectedly (ensure Magisk root is granted to PortalForge)."
+      }
+      throw IllegalStateException(msg)
     }
   }
 

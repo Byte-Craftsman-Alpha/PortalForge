@@ -2,6 +2,13 @@
 
 [← Back to README](README.md)
 
+## v1.0.4 — Root Captive DNS Port Conflict & Hotspot Mode Recovery
+
+### Bug Fixes
+- **Fixed `mdnsd` UDP Port `5353` Conflict (`EADDRINUSE`):** `RootHelperMain` previously hardcoded UDP `5353` for captive DNS redirection, colliding whenever Android's `mdnsd` daemon was running (`BindException: EADDRINUSE`) and causing an uncaught exit (`"Root gateway terminated unexpectedly"`). Replaced the fixed port with a dynamic non-mDNS bind (`15353`, fallback `25353` / `35353` / kernel ephemeral port `0`) and redirected `:53` via `PF_NAT_PRE` to the bound port.
+- **Automatic Conflicting Hotspot Recovery (`code 3` / `ERROR_INCOMPATIBLE_MODE`):** When `startLocalOnlyHotspot` fails with `code 3` because a system SoftAp or stale local-only hotspot is active, `RootHelperMain` now stops the conflicting SoftAp (`stopLocalOnlyHotspot` + `cmd wifi stop-softap`) without touching saved hotspot credentials and retries once, plus provides clear error messages for all Android `LocalOnlyHotspot` failure codes (`1`, `3`, `4`).
+- **Accurate Root Helper Diagnostics:** Caught all startup exceptions inside `RootHelperMain.main()` so errors clean up the temporary AP and emit `ERROR` messages, and captured `stderr` in `RootGatewayController` rather than misreporting root initialization failures as missing Magisk access.
+
 ## v1.0.3 — UI Polish: Card Text Wrapping & Flush Table Corners
 
 ### UI & Layout Fixes
